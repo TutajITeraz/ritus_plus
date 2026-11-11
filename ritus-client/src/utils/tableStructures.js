@@ -36,8 +36,9 @@ export const CONVERSION_MAPS = {
 };
 
 // Pairs with a real field mapping: content<->usuarium is bidirectional,
-// cantus->content is one-way (see the Cantus Index conversion report for
-// the unmapped fields).
+// cantus<->content converts both ways (the fields that only exist in Cantus
+// are lost on the way to eCatalogus; see ConversionDescription.jsx).
 export const canConvertStructures = (from, to) =>
   (["content", "usuarium"].includes(from) && ["content", "usuarium"].includes(to)) ||
-  (from === "cantus" && to === "content");
+  (from === "cantus" && to === "content") ||
+  (from === "content" && to === "cantus");

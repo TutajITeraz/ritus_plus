@@ -4,7 +4,7 @@
 
 import { fetchProjectContent, saveProjectContent, updateProject } from "../apiUtils";
 import { convertRows } from "./convertRows";
-import { sortCantusRows } from "./cantusSequence";
+import { sortCantusRows, sortContentRows } from "./cantusSequence";
 import {
   TABLE_STRUCTURES,
   CONVERSION_MAPS,
@@ -32,6 +32,7 @@ export const convertProjectTable = async (project, target, fetchMappingFile) => 
   if (content.length > 0) {
     let sourceRows = content.map((row) => ({ ...row.data }));
     if (from === "cantus") sourceRows = sortCantusRows(sourceRows);
+    else if (from === "content" && target === "cantus") sourceRows = sortContentRows(sourceRows);
     const rows = await convertRows({
       sourceRows,
       conversionMap: CONVERSION_MAPS[from],

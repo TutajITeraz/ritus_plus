@@ -87,11 +87,26 @@ const CantusStructure = [
     dictionary_display_col: "id",
     dictionary_export_col: "id",
     dictionary: "cantus_ids.csv",
-    lookupColumn: "field_full_text_original",
+    lookupColumn: "field_full_text",
   },
+  // The text as typed or imported (kept in the row). Cantus ID can be filled
+  // from it ("Cantus ID based on Full text"); Cantus Preview shows the text the
+  // Cantus ID stands for.
   {
     name: "field_full_text",
     display_name: "Full text",
+    type: "text",
+    editable: true,
+    can_be_null: true,
+    width: 300,
+    style: {
+      whiteSpace: "normal",
+      wordWrap: "break-word",
+    },
+  },
+  {
+    name: "field_cantus_preview",
+    display_name: "Cantus Preview",
     type: "automatic",
     editable: false,
     can_be_null: true,

@@ -43,17 +43,21 @@ export const convertRows = async ({
         newRow[col.name] = col.value ?? "";
       });
 
-      for (const [sourceField, mapping] of Object.entries(conversionMap)) {
+      for (const [sourceField, mappingEntry] of Object.entries(conversionMap)) {
+        // An entry can carry its own spec for one target (byTarget[target] =
+        // {to, mappingFunction | mappingFile}) when the generic function or file
+        // belongs to another target (e.g. the Usuarium one).
+        const override = mappingEntry.byTarget?.[targetStructureName];
         // A map can describe several targets; skip entries for other ones.
-        if (!mapping[targetStructureName]) continue;
-        const targetField = Array.isArray(mapping[targetStructureName])
-          ? mapping[targetStructureName]
-          : [mapping[targetStructureName]];
+        if (!mappingEntry[targetStructureName] && !override) continue;
+        const mapping = override ?? mappingEntry;
+        const targetValue = override ? override.to : mappingEntry[targetStructureName];
+        const targetField = Array.isArray(targetValue) ? targetValue : targetValue ? [targetValue] : [];
         const value = sourceRow[sourceField];
 
         if (mapping.mappingFunction) {
           const result = mapping.mappingFunction(sourceRow);
-          if (typeof result === "object") {
+          if (result && typeof result === "object") {
             Object.entries(result).forEach(([key, val]) => {
               newRow[key] = val;
             });
@@ -85,7 +89,7 @@ export const convertRows = async ({
               if (mappedValue && !newRow[field]) newRow[field] = mappedValue;
             });
           }
-        } else if (mapping[targetStructureName]) {
+        } else {
           targetField.forEach((field) => {
             if (value && !newRow[field]) newRow[field] = value;
           });
@@ -102,12 +106,24 @@ export const convertRows = async ({
     })
   );
 
-  // Running sequence over the whole table
+  // Running sequence over the whole table - except in Cantus, which numbers
+  // chants per folio (restarting at 1 on every folio).
   const seqCol = targetStructure.find((col) => col.type === "sequence")?.name;
   if (seqCol) {
-    newData.forEach((row, idx) => {
-      row[seqCol] = idx + 1;
-    });
+    if (targetStructureName === "CantusStructure") {
+      let previous = Symbol("none");
+      let n = 0;
+      newData.forEach((row) => {
+        const folio = String(row.field_folio ?? "");
+        n = folio === previous ? n + 1 : 1;
+        previous = folio;
+        row[seqCol] = n;
+      });
+    } else {
+      newData.forEach((row, idx) => {
+        row[seqCol] = idx + 1;
+      });
+    }
   }
   return newData;
 };

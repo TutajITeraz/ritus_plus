@@ -15,7 +15,7 @@ import {
   UsuariumStructure_conv,
   CantusStructure_conv,
 } from "./ConversionDescription";
-import { sortCantusRows } from "../utils/cantusSequence";
+import { sortCantusRows, sortContentRows } from "../utils/cantusSequence";
 import { convertRows, createMappingFetcher } from "../utils/convertRows";
 
 const CONVERSION_MAPS = {
@@ -56,7 +56,11 @@ const Converter = ({
       // Cantus numbers chants per folio; put the rows in book order first so the
       // running sequence_in_ms assigned below is correct for the whole manuscript.
       const orderedSource =
-        sourceStructureKey === "cantus" ? sortCantusRows(sourceData) : sourceData;
+        sourceStructureKey === "cantus"
+          ? sortCantusRows(sourceData)
+          : sourceStructureKey === "content" && targetStructureKey === "cantus"
+          ? sortContentRows(sourceData)
+          : sourceData;
       const newData = await convertRows({
         sourceRows: orderedSource,
         conversionMap,

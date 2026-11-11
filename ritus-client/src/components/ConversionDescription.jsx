@@ -32,12 +32,15 @@ export const ContentStructure_conv = {
   },
   formula_text_from_ms: {
     UsuariumStructure: "ITEM",
+    CantusStructure: "field_full_text",
   },
   digital_page_number: {
     UsuariumStructure: "PAGE NUMBER (DIGITAL)",
+    CantusStructure: "field_imageref_from_chant",
   },
   where_in_ms_from: {
     UsuariumStructure: "PAGE NUMBER (ORIGINAL)",
+    byTarget: { CantusStructure: { to: "field_folio" } },
     mappingFunction: (row) =>
       row.where_in_ms_to
         ? `${row.where_in_ms_from || ""} - ${row.where_in_ms_to || ""}`
@@ -58,6 +61,10 @@ export const ContentStructure_conv = {
   function_id: {
     UsuariumStructure: "GENRE",
     mappingFile: "/data/mapping/function_id_to_genre.tsv",
+    // The canonical Cantus genre of the function (first of its cantus_codes).
+    byTarget: {
+      CantusStructure: { to: "field_genre", mappingFile: "/data/mapping/function_id_to_cantus_genre.tsv" },
+    },
   },
   subfunction_id: {
     UsuariumStructure: "GENRE",
@@ -69,6 +76,60 @@ export const ContentStructure_conv = {
   mass_hour: {
     CantusStructure: "field_office",
     mappingFile: "/data/mapping/mass_hour_to_cantus_office.tsv",
+  },
+  // --- eCatalogus (Content) -> Cantus Index: the reverse of CantusStructure_conv.
+  // What Content cannot carry is not restored: field_position, field_finalis,
+  // the old field_differentia, field_full_text_original, field_melody_id, the
+  // kind of marginalia (L/R/T/B/P all became ADDED, back as A), modes outside
+  // the Cantus description, and the per-folio numbers of field_sequence (they
+  // are renumbered 1..n on each folio).
+  subrite_name_from_ms: {
+    CantusStructure: "field_rubrics",
+  },
+  // Codes of Cantus Services that are not a Mass/Hour travel in the comments
+  // as "Cantus office: E" (see CantusStructure_conv.field_notes_chant); take
+  // them out of the notes and put them back into field_office.
+  comments: {
+    byTarget: {
+      CantusStructure: {
+        mappingFunction: (row) => {
+          const comments = String(row.comments ?? "");
+          const match = comments.match(/(?:^|; )Cantus office: ([^;]+)$/);
+          if (!match) return { field_notes_chant: comments };
+          // A Mass/Hour set in the row wins over the remembered Cantus code.
+          return {
+            field_notes_chant: comments.slice(0, match.index),
+            ...(row.mass_hour ? {} : { field_office: match[1].trim() }),
+          };
+        },
+      },
+    },
+  },
+  cantus_id: {
+    CantusStructure: "field_cantus_id",
+  },
+  original_or_added: {
+    byTarget: {
+      CantusStructure: {
+        to: "field_marginalia",
+        mappingFunction: (row) => (String(row.original_or_added ?? "").toUpperCase() === "ADDED" ? "A" : ""),
+      },
+    },
+  },
+  // Rite name -> the canonical Cantus feast of that rite; rites that came
+  // from elsewhere than Cantus have none and leave the feast empty.
+  rite_id: {
+    CantusStructure: "field_feast",
+    mappingFile: "/data/mapping/rite_id_to_cantus_feast.tsv",
+  },
+  chant_mode: {
+    CantusStructure: "field_mode",
+  },
+  chant_differentia: {
+    CantusStructure: "field_differentia_database",
+  },
+  melody: {
+    CantusStructure: "field_melody",
   },
 };
 

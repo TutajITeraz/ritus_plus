@@ -65,3 +65,14 @@ export const sortCantusRows = (rows) => {
   );
   return keyed.map((k) => k.row);
 };
+
+// The other direction (eCatalogus -> Cantus): book order is the running
+// sequence_in_ms. Stable, rows without a usable number keep their place at the end.
+export const sortContentRows = (rows) =>
+  rows
+    .map((row, index) => {
+      const n = Number(row.sequence_in_ms);
+      return { row, index, seq: row.sequence_in_ms === "" || row.sequence_in_ms == null || isNaN(n) ? Infinity : n };
+    })
+    .sort((a, b) => a.seq - b.seq || a.index - b.index)
+    .map((k) => k.row);
