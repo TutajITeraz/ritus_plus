@@ -299,16 +299,7 @@ const TableEditor = () => {
   }, [projectId]);
 
   const handleLoadTranscription = async () => {
-    if (structureKey !== "content") {
-      toaster.create({
-        title: "Error",
-        description: "Load Transcription is only supported for eCatalogus Structure",
-        type: "error",
-        duration: 3000,
-      });
-      return;
-    }
-    if (hasMeaningfulData(data)) {
+    if (structureKey !== "content" || hasMeaningfulData(data)) {
       setShowOverwriteDialog(true);
       return;
     }
@@ -322,13 +313,16 @@ const TableEditor = () => {
       const images = await fetchImages(projectId);
       console.log("Fetched images:", images);
 
-      const mergedRows = buildRowsFromTranscription(images, currentStructure);
+      const targetStructure = structures.content;
+      const mergedRows = buildRowsFromTranscription(images, targetStructure);
 
       console.log("Transformed data:", mergedRows);
-      setData(mergedRows.length > 0 ? [...mergedRows] : [generateEmptyRow(currentStructure)]);
+      setShouldLoadContent(false);
+      setStructureKey("content");
+      setData(mergedRows.length > 0 ? [...mergedRows] : [generateEmptyRow(targetStructure)]);
       console.log(
         "Set transcription data:",
-        mergedRows.length > 0 ? mergedRows : [generateEmptyRow(currentStructure)]
+        mergedRows.length > 0 ? mergedRows : [generateEmptyRow(targetStructure)]
       );
       toaster.create({
         title: "Success",
@@ -612,19 +606,29 @@ const TableEditor = () => {
           <Dialog.Positioner>
             <Dialog.Content>
               <Dialog.Header>
-                <Dialog.Title>Overwrite Existing Data?</Dialog.Title>
+                <Dialog.Title>{structureKey !== "content" ? "Switch Structure and Load?" : "Overwrite Existing Data?"}</Dialog.Title>
                 <Dialog.CloseTrigger asChild>
                   <CloseButton size="sm" />
                 </Dialog.CloseTrigger>
               </Dialog.Header>
               <Dialog.Body>
-                Loading transcriptions will overwrite existing table data. Do
-                you want to proceed?
+                {structureKey !== "content" && (
+                  <>
+                    Transcriptions can only be loaded into the eCatalogus
+                    Structure. The table will be switched from{" "}
+                    {structureCollection.items.find((i) => i.value === structureKey)?.label ?? structureKey}{" "}
+                    to eCatalogus Structure.{" "}
+                  </>
+                )}
+                {hasMeaningfulData(data)
+                  ? "Loading transcriptions will overwrite existing table data. "
+                  : ""}
+                Do you want to proceed?
               </Dialog.Body>
               <Dialog.Footer>
                 <Button variant="outline" onClick={() => setShowOverwriteDialog(false)}>Cancel</Button>
                 <Button colorScheme="red" onClick={loadTranscription}>
-                  Overwrite
+                  {structureKey !== "content" ? "Switch and load" : "Overwrite"}
                 </Button>
               </Dialog.Footer>
             </Dialog.Content>

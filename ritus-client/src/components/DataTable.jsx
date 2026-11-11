@@ -310,10 +310,38 @@ const getRowHeight = (row, tableStructure, dictionaries) => {
   return Math.max(maxLines * lineHeight, 30) + padding;
 };
 
+const describeValue = (value) => {
+  if (value == null || value === "") return "";
+  const str = String(value);
+  return str.length < 100 ? ` (value: "${str}")` : "";
+};
+
 const DataTable = ({ tableStructure, data = [], setData, structureKey = "content" }) => {
   const [selection, setSelection] = useState(null);
   const [selectedRows, setSelectedRows] = useState(() => new Set());
   const [validationErrors, setValidationErrors] = useState([]);
+  const [expandedErrorGroups, setExpandedErrorGroups] = useState(
+    () => new Set()
+  );
+  const groupedErrors = useMemo(() => {
+    const groups = new Map();
+    validationErrors.forEach((error) => {
+      if (!groups.has(error.columnName)) groups.set(error.columnName, []);
+      groups.get(error.columnName).push(error);
+    });
+    return tableStructure
+      .filter((col) => groups.has(col.name))
+      .map((col) => ({
+        name: col.name,
+        label: col.display_name || col.name,
+        errors: groups.get(col.name),
+      }))
+      .concat(
+        [...groups.keys()]
+          .filter((name) => !tableStructure.some((c) => c.name === name))
+          .map((name) => ({ name, label: name, errors: groups.get(name) }))
+      );
+  }, [validationErrors, tableStructure]);
   const [cellErrors, setCellErrors] = useState(new Map());
   const [visibleColumns, setVisibleColumns] = useState(
     tableStructure.reduce((acc, col) => ({ ...acc, [col.name]: true }), {})
@@ -396,7 +424,7 @@ const DataTable = ({ tableStructure, data = [], setData, structureKey = "content
             errors.push({
               rowId: row._internalId,
               columnName: col.name,
-              message: `Row ${rowIndex + 1}: ${col.display_name}: ${error}`,
+              message: `Row ${rowIndex + 1}: ${col.display_name}: ${error}${describeValue(value)}`,
               rowIndex,
             });
           }
@@ -411,7 +439,7 @@ const DataTable = ({ tableStructure, data = [], setData, structureKey = "content
               columnName: col.name,
               message: `Row ${rowIndex + 1}: ${
                 col.display_name
-              } must be unique`,
+              } must be unique${describeValue(value)}`,
               rowIndex,
             });
           }
@@ -428,7 +456,7 @@ const DataTable = ({ tableStructure, data = [], setData, structureKey = "content
               columnName: col.name,
               message: `Row ${rowIndex + 1}: ${
                 col.display_name
-              } must be a valid option from ${col.dictionary}`,
+              } must be a valid option from ${col.dictionary}${describeValue(value)}`,
               rowIndex,
             });
           }
@@ -472,7 +500,7 @@ const DataTable = ({ tableStructure, data = [], setData, structureKey = "content
               columnName: col.name,
               message: `Row ${rowIndex + 1}: ${
                 col.display_name
-              } must be a valid id from ${col.dictionary}`,
+              } must be a valid id from ${col.dictionary}${describeValue(value)}`,
               rowIndex,
             });
           }
@@ -2040,7 +2068,10 @@ const DataTable = ({ tableStructure, data = [], setData, structureKey = "content
             motionPreset="slide-in-bottom"
             unmountOnExit
             open={errorDialogOpen}
-            onOpenChange={(e) => setErrorDialogOpen(e.open)}
+            onOpenChange={(e) => {
+              setErrorDialogOpen(e.open);
+              if (e.open) setExpandedErrorGroups(new Set());
+            }}
           >
             <Dialog.Trigger asChild>
               <Button colorPalette="red">
@@ -2056,18 +2087,47 @@ const DataTable = ({ tableStructure, data = [], setData, structureKey = "content
                     <Dialog.Title>Validation Errors</Dialog.Title>
                   </Dialog.Header>
                   <Dialog.Body>
-                    <div style={{ maxHeight: "200px", overflowY: "auto" }}>
-                      <ul>
-                        {validationErrors.map((error, index) => (
-                          <li
-                            key={index}
-                            style={{ cursor: "pointer" }}
-                            onClick={() => scrollToError(error)}
-                          >
-                            {error.message}
-                          </li>
-                        ))}
-                      </ul>
+                    <div style={{ maxHeight: "400px", overflowY: "auto" }}>
+                      {groupedErrors.map((group) => {
+                        const expanded = expandedErrorGroups.has(group.name);
+                        return (
+                          <div key={group.name}>
+                            <div
+                              role="button"
+                              style={{
+                                cursor: "pointer",
+                                fontWeight: 600,
+                                padding: "4px 0",
+                                userSelect: "none",
+                              }}
+                              onClick={() =>
+                                setExpandedErrorGroups((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(group.name)) next.delete(group.name);
+                                  else next.add(group.name);
+                                  return next;
+                                })
+                              }
+                            >
+                              {expanded ? "▼" : "▶"} {group.label} (
+                              {group.errors.length})
+                            </div>
+                            {expanded && (
+                              <ul style={{ paddingLeft: "24px" }}>
+                                {group.errors.map((error, index) => (
+                                  <li
+                                    key={index}
+                                    style={{ cursor: "pointer" }}
+                                    onClick={() => scrollToError(error)}
+                                  >
+                                    {error.message}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </Dialog.Body>
                   <Dialog.Footer>
