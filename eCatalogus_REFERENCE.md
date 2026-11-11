@@ -14,14 +14,15 @@ This document is the "what is where" list.
 
 eCatalogus gives every dictionary row a UUID that means the same thing on every
 instance. Two dictionaries — `rite-names` and `formulas` — also publish a plain
-numeric `id`; every other dictionary publishes `uuid` only. So:
+numeric `id` (not ritus's number, see §5) and, on request (`?legacy_ids=`), the
+`legacy_id` that ritus's own numbering is. Every other dictionary publishes
+`uuid` only. So:
 
 - a **name** is safe to send: the importer resolves it the same way everywhere;
 - a **UUID** is safe to store and send: it means the same thing on every instance;
 - a **legacy integer** is safe only inside ritus, as a join key to our own rows.
-  It is never sent to eCatalogus. Whether it is safe to *read* from eCatalogus's
-  `id` field depends on the dictionary — see §5, trap 3. It agrees with ritus's
-  own numbering for `rite-names`; it does not for `formulas`.
+  It is never sent to eCatalogus. It is resolved through eCatalogus's own
+  `legacy_id` (`?legacy_ids=`), never through the plain `id` — see §5.
 
 ---
 
@@ -53,6 +54,8 @@ instance:
 | `music_notation_id` | **name** | name, verbatim | same |
 | `contributor_id` | **initials** | initials, verbatim | same |
 | `layer`, `mass_hour`, `genre`, `season_month`, `week`, `day` | **short name** | short name, verbatim | same |
+| `chant_mode` | **Cantus mode code** (`1`, `2T`, `r` …) | short name, verbatim; `-`, `G`, `F`, `E`, `P`, `0` left out with a warning | `chant_mode_id` |
+| `chant_differentia` | **Differentiae Database ID** (`118a`) | short name, verbatim | `chant_differentia_id` |
 
 **The migration deliberately does not touch these.** It could add a `*_uuid` for
 them, but that would turn ordinary data-entry noise into migration blockers: a
@@ -78,16 +81,19 @@ editors.
 migration and the join key if it ever has to be re-run. They are simply never
 read for anything API-facing.
 
-**Where a `*_uuid` exists it wins.** The upload resolves in this order: `*_uuid`
-on the row → a value that already is a UUID → a name sent verbatim → the local
-cache. So after the migration, no lookup happens at all for migrated rows.
+**The local dictionary wins over a stored `*_uuid` for rite and formula
+integers.** The upload resolves in this order: a `rite_id` / `formula_id` the
+local cache knows → `*_uuid` on the row → a value that already is a UUID → a name
+sent verbatim → the local cache. A `*_uuid` written before 2026-10-28 came from
+a cache whose `legacy_id` was eCatalogus's plain `id` and may name the wrong
+entry; `verify` reports those, and `map` + `apply` rewrite them.
 
 ### 2.2 Dropped — nothing in the API can resolve them
 
 | ritus column | Stored now | Why it cannot be sent |
 |---|---|---|
 | `quire_id` | legacy id (int) | Quires belong to one manuscript, not to a shared vocabulary. No `quires` dictionary exists, and none will. |
-| `edition_index` | text | No read endpoint for `EditionContent`. |
+| `edition_index` | text | No read endpoint for `EditionContent`. (Cantus IDs go to `cantus_id`, §2.3.) |
 | `edition_subindex` | text | Only meaningful beside `edition_index`. |
 
 The dialog drops these with a visible notice rather than failing the upload.
@@ -97,6 +103,8 @@ The dialog drops these with a visible notice rather than failing the upload.
 | ritus column | Type | eCatalogus field |
 |---|---|---|
 | `sequence_in_ms` | integer | `sequence_in_ms` |
+| `cantus_id` | text (`001001`, kept as text) | `cantus_id` |
+| `melody` | text (Volpiano) | `melody` |
 | `rite_sequence_in_the_MS` | integer | `rubric_sequence_in_the_MS` |
 | `digital_page_number` | integer | `digital_page_number` |
 | `where_in_ms_from` / `where_in_ms_to` | text | same |
@@ -146,18 +154,25 @@ display. None is in the payload.
 | `ritus-server/data/migration/map.log.json`, `apply.log.json` | Counts, for the record that the migration was sound | small | yes | not needed at runtime |
 | `ritus-server/instance/projects.db.bak-*` | Automatic backup taken by `--apply` | varies | no | — |
 
-Only three of the fourteen vocabularies get a browser index, because only those
-three are looked up at upload time. The other eleven are cached for the
+Only three of the sixteen vocabularies get a browser index, because only those
+three are looked up at upload time. The other thirteen are cached for the
 migration's name-matching and are never sent to the browser.
 
 ### 3.3 ritus's own dictionaries (unchanged, still required)
 
-Provided separately, per the README. The pull script reads them to attach ritus's
-`legacy_id` to each cached entry.
+Provided separately, per the README. The pull script reads the ids in
+`rite_names.csv` and `formulas.csv` and asks eCatalogus which entry each one is
+(`?legacy_ids=`), to attach ritus's `legacy_id` to each cached entry.
 
 `rite_names.csv`, `formulas.csv`, `functions.csv`, `sections.tsv`,
 `liturgical_genres.tsv`, `layer.tsv`, `mass_hour.tsv`, `genre.tsv`,
-`season_month.tsv`, `week.tsv`, `day.tsv`, `music_notation.tsv`.
+`season_month.tsv`, `week.tsv`, `day.tsv`, `music_notation.tsv`,
+`chant_mode.tsv`.
+
+`ritus-server/data/ecatalogus/ritus-assigned-ids.tsv` records the ids `sync`
+gave to terms created in eCatalogus after the migration (they have no legacy
+id): `1000000 +` the first 28 bits of the uuid, so every machine derives the
+same number. `pull` reads it back, so those ids keep resolving.
 
 They live in **two different places depending on the layout**, and the scripts
 detect which by looking for `formulas.csv`:
@@ -181,25 +196,23 @@ and reports what changed.
 
 | | |
 |---|---|
-| `pull` | Re-downloads all fourteen vocabularies into the cache and rewrites the browser indexes. **Full replace, never a merge** — `?since=` cannot report a term withdrawn upstream, so a merge would keep deleted entries forever. Nothing is written until every download has succeeded, so a failure leaves the previous cache intact. |
+| `pull` | Re-downloads all sixteen vocabularies (the two chant ones only where the instance has them) into the cache and rewrites the browser indexes. **Full replace, never a merge** — `?since=` cannot report a term withdrawn upstream, so a merge would keep deleted entries forever. Nothing is written until every download has succeeded, so a failure leaves the previous cache intact. |
 | `sync` | Appends terms eCatalogus has that ritus's own dictionaries lack, so they appear in the table editor's dropdowns and stop being flagged by Validate. Existing rows, their order and their ids never move. Idempotent. |
 
-**All twelve local dictionary files are covered**, including `rite_names.csv`
-and `formulas.csv` — the table editor keys both by the ritus integer, and
-eCatalogus now publishes that same integer as `id` on both. `sync` writes it
-straight from the API response; nothing is derived or guessed.
+**All thirteen local dictionary files are covered**, including `rite_names.csv`
+and `formulas.csv` — the table editor keys both by the ritus integer. An
+eCatalogus entry is already there when its legacy id (from `?legacy_ids=`) is in
+the file. An entry with no legacy id gets a derived id (§3.3), or the id of a
+ritus-only row with the same name.
 
-`formulas.csv` has one extra safeguard: `sync` first samples pre-existing
-entries and checks that eCatalogus's `id` actually agrees with the number
-already sitting in the local file. It does for `rite_names.csv`. It does
-**not**, reliably, for `formulas.csv` — eCatalogus's `id` there is a plain,
-unrelated autoincrement that only coincidentally matches ritus's own numbering
-for the first few rows before diverging (confirmed live: 49 of 50 sampled
-entries disagreed). When that check fails, `sync` adds nothing for that file
-and says so, rather than writing rows under a number that resolves to the
-wrong formula. Until eCatalogus's `formulas` endpoint publishes the actual
-legacy number per row (today it's only obtainable one at a time, via
-`?legacy_ids=`), `formulas.csv` stays manually maintained.
+`sync` also keeps `cantus_codes` current in `functions.csv` (added as a column
+the first time eCatalogus publishes it). `chant-differentiae` is cached but
+not synced to a local file: its data is CC BY-NC-SA 4.0 (Differentiae
+Database) and a local dictionary would hand it to every browser.
+
+The API throttles anonymous clients; `pull` waits as asked (HTTP 429). The first
+pull after this change asks for every legacy id and takes about four minutes;
+later pulls reuse the ones already known.
 
 The panel is deliberately not wired to the upload dialog: an upload resolves
 against whatever cache is on disk, so a refresh must never start underneath one.
@@ -229,14 +242,15 @@ needs credentials.
 | `/api/v1/manuscripts/{uuid}/content/summary/` | GET | — | Re-check after upload |
 | `/api/v1/manuscripts/{uuid}/content/bulk/` | POST | ✔ | `dry_run` first, then the real import |
 | `/api/v1/dictionaries/{slug}/?limit=&offset=` | GET | — | `pull` only — never during an upload |
+| `/api/v1/dictionaries/{slug}/?legacy_ids=` | GET | — | `pull` only: ritus's integers for `rite-names` and `formulas` |
 
 Query parameters we send: `search`, `limit`, `offset`. Unknown parameters are now
 rejected with `400`.
 
 **Deliberately not used:**
 
-- **`id`** on dictionary entries — instance-local, and removed from the API.
-- **`?legacy_ids=`** — see the warning in §5.
+- **`id`** on dictionary entries — not ritus's numbering (§5).
+- **`?legacy_ids=` for `content-functions`** — see the warning in §5.
 - Credentials on the manuscript list — the endpoint applies no visibility filter,
   so they would change nothing.
 - `/api/etl/` — internal replication between instances, not for third parties.
@@ -269,28 +283,24 @@ id 81 ("Prefatio") derives to a UUID that exists on the server and holds
 safe to accept when the cached entry's name also matches the one ritus has —
 never on its own.
 
-**`?legacy_ids=` is not universally safe.** Their `legacy_id` means *eCatalogus's*
+**`?legacy_ids=` is safe for `rite-names` and `formulas` only.** Their `legacy_id` means *eCatalogus's*
 pre-migration primary key; our `legacy_id` column means *ritus's* dictionary id.
-For `formulas` and `rite-names` these coincide — 300/300 sampled agree with the
-server. For **`content-functions` they do not**: ritus has Collecta=79, eCatalogus
+For `formulas` and `rite-names` these coincide — checked in full on 2026-10-28:
+4564/4564 rite names and 13228/13228 formulas. For **`content-functions` they do not**: ritus has Collecta=79, eCatalogus
 has Collecta=1, so `?legacy_ids=79` returns a different function entirely (3 of
 113 sampled resolved to the wrong entry, the other 110 came back unresolved). It
 costs us nothing today, because `function_id` is stored and sent as a name — but
-do not adopt `?legacy_ids=` as a general rule.
+do not use `?legacy_ids=` beyond the two id-keyed dictionaries.
 
-**eCatalogus's plain `id` and its `?legacy_ids=`-derived `legacy_id` are not the
-same number, even for the same dictionary.** `rite-names` and `formulas` both
-publish a plain `id` on a general listing (§1). For `rite-names` that `id`
-happens to *be* the pre-migration primary key — same number either way. For
-`formulas` it is not: it is a separate, unrelated Django autoincrement that
-only coincidentally agrees with the real legacy number for the first handful of
-rows (`id: 1` ↔ legacy `1`, `id: 2` ↔ legacy `3`, `id: 3` ↔ legacy `5` …) before
-silently diverging. Live sample: 50 pre-existing `formulas.csv` entries checked
-against the plain `id` field, 49 disagreed. `sync` (§3.4) checks for exactly
-this before trusting `id` on any file, which is why `formulas.csv` stays
-manually maintained and `rite_names.csv` does not — not a hardcoded distinction,
-a measured one. Never assume a present, plausible-looking `id` field is the
-number you already hold; check a sample first.
+**eCatalogus's plain `id` and its `legacy_id` are not the same number, for
+either dictionary.** For `formulas` the plain `id` is an unrelated
+autoincrement (`id: 2` ↔ legacy `3`, `id: 3` ↔ legacy `5` …). For `rite-names`
+it agrees only up to 3388; from legacy 3389 on it drifts (1177 of 4564 entries:
+"contra paganos" is legacy 3490, `id` 3488, and `id` 3490 is "contra
+persecutores"). Until 2026-10-28 the cache stored the plain `id` as
+`legacy_id`, so uploads and `map` resolved those rites and nearly every formula
+to the wrong entry, and `sync` added two duplicate rites (3388, 3393). The
+cache now stores eCatalogus's `legacy_id` (§3.3); never read the plain `id`.
 
 ---
 

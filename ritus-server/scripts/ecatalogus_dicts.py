@@ -20,17 +20,15 @@ DESCRIPTION: Pulls the eCatalogus controlled vocabularies into a local cache,
 
 WHY THIS EXISTS:
   UUIDs are the only identifier eCatalogus guarantees means the same thing on
-  every instance. Two dictionaries, `rite-names` and `formulas`, also publish a
-  plain numeric `id` straight from the canonical instance - every other
-  dictionary publishes `uuid` only. Where content columns hold a ritus integer
-  (`rite_id`, `formula_id`, a Usuarium id), `map`/`apply` resolve it to a uuid
-  via the cache before it is ever sent, so nothing ritus-local is sent to
-  eCatalogus and nothing cross-instance is trusted for identity.
+  every instance. Where content columns hold a ritus integer (`rite_id`,
+  `formula_id`, a Usuarium id), `map`/`apply` resolve it to a uuid via the
+  cache before it is ever sent, so nothing ritus-local is sent to eCatalogus
+  and nothing cross-instance is trusted for identity.
 
-  `id`, where it exists, is not automatically ritus's own numbering - see
-  id_scheme_trustworthy() below and eCatalogus_REFERENCE.md §5. It agrees with
-  ritus's numbering for `rite-names`. It does not for `formulas`, which is why
-  `sync` writes to `rite_names.csv` but refuses to write to `formulas.csv`.
+  ritus's integers for rite names and formulas are eCatalogus's legacy ids.
+  `pull` asks for them with `?legacy_ids=` - the plain `id` that `rite-names`
+  and `formulas` also publish is a different number (for rite names from 3389
+  on, for formulas almost everywhere). See eCatalogus_REFERENCE.md §5.
 
 USAGE:
   python3 scripts/ecatalogus_dicts.py pull
@@ -113,6 +111,25 @@ def find_index_out():
 
 PAGE_SIZE = 1000
 HTTP_TIMEOUT = 180
+# Ids per `?legacy_ids=` request - keeps the URL well under common limits.
+LEGACY_BATCH = 500
+THROTTLE_RETRIES = 5
+
+# The two dictionaries ritus keys by its own integer (`rite_id`, `formula_id`),
+# and the local file that holds that numbering. It is eCatalogus's legacy id.
+ID_KEYED = {
+    "rite-names": "rite_names.csv",
+    "formulas": "formulas.csv",
+}
+# Terms created in eCatalogus after the migration have no legacy id, but the
+# table editor still needs an integer for them. `sync` derives one from the
+# uuid, above this number - far above any legacy number - and records it in the
+# cache directory, so `pull` can map it back to the uuid.
+RITUS_ID_START = 1000000
+RITUS_IDS_FILE = "ritus-assigned-ids.tsv"
+# Written to the sidecar of an id-keyed dictionary whose legacy_id column came
+# from `?legacy_ids=`.
+LEGACY_SOURCE = "legacy_ids"
 
 UUID_LENGTH = 36
 
@@ -126,25 +143,34 @@ class Dictionary:
     ritus_columns the content columns that reference this vocabulary
     local_name    the column in ritus's own CSV holding the name, used only
                   for the human-readable label in map's mapping-*.tsv output
+    optional      not every instance has it yet: a 404 skips it instead of
+                  failing the whole pull
     """
 
-    def __init__(self, slug, label, remote_names, ritus_columns, local_name=None):
+    def __init__(self, slug, label, remote_names, ritus_columns, local_name=None,
+                 optional=False):
         self.slug = slug
         self.label = label
         self.remote_names = remote_names
         self.ritus_columns = ritus_columns
         self.local_name = local_name
+        self.optional = optional
 
     @property
     def filename(self):
         return "%s.tsv" % self.slug
 
 
-# Fourteen vocabularies, covering all sixteen ritus content columns that
+# Sixteen vocabularies, covering all eighteen ritus content columns that
 # reference one. `music-notation-names` is cached for completeness but is NOT how
 # music_notation_id resolves - that field points at per-manuscript notation
 # records, and the server resolves it from the notation NAME against the target
 # manuscript. See ecatalogus.js.
+#
+# `chant-modes` and `chant-differentiae` came with the Cantus import and are
+# optional until every instance has them. chant-differentiae is data from the
+# Differentiae Database under CC BY-NC-SA 4.0: its `rights` are kept in the
+# sidecar and must travel with any copy of the cached table.
 DICTIONARIES = [
     Dictionary("rite-names", "indexerapp.RiteNames", ("name",),
                ("rite_id",), "text"),
@@ -175,6 +201,10 @@ DICTIONARIES = [
                ("music_notation_id",), "name"),
     Dictionary("contributors", "indexerapp.Contributors", ("initials",),
                ("contributor_id",), None),
+    Dictionary("chant-modes", "indexerapp.ChantMode", ("short_name",),
+               ("chant_mode",), "name", optional=True),
+    Dictionary("chant-differentiae", "indexerapp.ChantDifferentia", ("short_name",),
+               ("chant_differentia",), None, optional=True),
 ]
 
 BY_SLUG = {d.slug: d for d in DICTIONARIES}
@@ -365,50 +395,146 @@ class Cache:
 # pull
 # --------------------------------------------------------------------------- #
 
-def http_get_json(url):
+class HTTPStatusError(RuntimeError):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+def http_get(url):
+    """GET a JSON document. Returns (payload, headers).
+
+    The API throttles anonymous clients (429). A pull is a few hundred
+    requests, so it waits as long as the server asks and tries again.
+    """
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as error:
-        body = error.read().decode("utf-8", "replace")[:400]
-        raise RuntimeError("HTTP %s from %s\n%s" % (error.code, url, body))
-    except urllib.error.URLError as error:
-        raise RuntimeError("could not reach %s (%s)" % (url, error.reason))
+    for attempt in range(THROTTLE_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+                return json.load(response), response.headers
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", "replace")[:400]
+            if error.code == 429 and attempt < THROTTLE_RETRIES:
+                wait = error.headers.get("Retry-After") or ""
+                wait = int(wait) if wait.isdigit() else 30
+                log("      (throttled by the server, waiting %ds)" % (wait + 1))
+                time.sleep(wait + 1)
+                continue
+            raise HTTPStatusError("HTTP %s from %s\n%s" % (error.code, url, body), error.code)
+        except urllib.error.URLError as error:
+            raise RuntimeError("could not reach %s (%s)" % (url, error.reason))
+
+
+def http_get_json(url):
+    return http_get(url)[0]
 
 
 def fetch_dictionary(base, slug):
-    """Page through one vocabulary, following next_offset until it is null."""
+    """Page through one vocabulary, following next_offset until it is null.
+
+    Returns (rows, rights, license_link). `license_link` is the URL from the
+    `Link: <...>; rel="license"` header, kept because a TSV on disk has no
+    headers left to carry it.
+    """
     rows = []
     offset = 0
     rights = None
+    license_link = None
     while offset is not None:
         query = urllib.parse.urlencode({"limit": PAGE_SIZE, "offset": offset})
-        page = http_get_json("%s/api/v1/dictionaries/%s/?%s" % (base, slug, query))
+        page, headers = http_get("%s/api/v1/dictionaries/%s/?%s" % (base, slug, query))
         rows.extend(page.get("results") or [])
         rights = page.get("rights") or rights
+        license_link = license_link or parse_license_link(headers.get("Link"))
         offset = page.get("next_offset")
-    return rows, rights
+    return rows, rights, license_link
 
 
-def attach_source_ids(remote_rows):
-    """Take the integer id eCatalogus itself assigns, when it publishes one.
+def parse_license_link(header):
+    for part in (header or "").split(","):
+        if 'rel="license"' in part and "<" in part and ">" in part:
+            return part[part.index("<") + 1:part.index(">")]
+    return None
 
-    Only `rite-names` and `formulas` currently carry one - every other
-    dictionary publishes `uuid` only. Where it exists it is the canonical
-    instance's own numbering, and that numbering is exactly what ritus's own
-    `rite_names.csv` / `formulas.csv` have used since before eCatalogus
-    existed. It is taken as-is: no derivation, no local cross-check. If
-    eCatalogus ever adds `id` to another dictionary, it starts being trusted
-    here automatically.
+
+def fetch_legacy_ids(base, slug, wanted):
+    """Ask eCatalogus which entry each of `wanted` legacy ids is.
+
+    Returns ({uuid: legacy_id}, [legacy ids it does not know]). The answer's
+    `legacy_id` field is eCatalogus's own record of the pre-migration number -
+    the numbering ritus's rite_names.csv / formulas.csv use. The plain `id` on
+    a general listing is NOT that number (see eCatalogus_REFERENCE.md §5).
     """
     legacy_by_uuid = {}
-    for row in remote_rows:
-        row_uuid = row.get("uuid")
-        row_id = row.get("id")
-        if row_uuid and row_id is not None:
-            legacy_by_uuid[row_uuid] = str(row_id)
-    return legacy_by_uuid
+    unresolved = []
+    for start in range(0, len(wanted), LEGACY_BATCH):
+        batch = wanted[start:start + LEGACY_BATCH]
+        query = urllib.parse.urlencode({"limit": PAGE_SIZE, "legacy_ids": ",".join(batch)})
+        page = http_get_json("%s/api/v1/dictionaries/%s/?%s" % (base, slug, query))
+        for row in page.get("results") or []:
+            if row.get("uuid") and row.get("legacy_id") is not None:
+                legacy_by_uuid[row["uuid"]] = str(row["legacy_id"])
+        unresolved.extend(str(value) for value in page.get("unresolved_legacy_ids") or [])
+    return legacy_by_uuid, unresolved
+
+
+def read_ritus_ids(cache_dir, slug):
+    """{ritus id: uuid} for the ids ritus handed out itself (see sync)."""
+    path = os.path.join(cache_dir, RITUS_IDS_FILE)
+    if not os.path.isfile(path):
+        return {}
+    return {
+        row["ritus_id"]: row["uuid"]
+        for row in read_delimited(path)
+        if row.get("slug") == slug and row.get("ritus_id") and row.get("uuid")
+    }
+
+
+def attach_legacy_ids(base, dictionary, local_dir, cache_dir):
+    """uuid -> ritus's integer, for the two dictionaries ritus keys by id.
+
+    Every id in ritus's own file is looked up with `?legacy_ids=`; ids ritus
+    assigned itself to terms created after the migration come from
+    RITUS_IDS_FILE. Returns ({uuid: id}, [local ids eCatalogus does not know]).
+    """
+    filename = ID_KEYED.get(dictionary.slug)
+    if not filename:
+        return {}, []
+    assigned = read_ritus_ids(cache_dir, dictionary.slug)
+    path = os.path.join(local_dir, filename) if local_dir else None
+    local_rows = read_delimited(path) if path and os.path.isfile(path) else []
+    local_ids = {(row.get("id") or "").strip() for row in local_rows}
+    # A legacy id never changes, so ids the previous pull already got from
+    # `?legacy_ids=` are not asked again - that is thousands of requests on
+    # an API that throttles. Caches from before LEGACY_SOURCE are not reused:
+    # their legacy_id column is eCatalogus's plain `id`.
+    known = previous_legacy_ids(cache_dir, dictionary)
+    wanted = sorted(
+        (value for value in local_ids - set(assigned) - set(known) if value.isdigit()),
+        key=int,
+    )
+    legacy_by_uuid, unresolved = fetch_legacy_ids(base, dictionary.slug, wanted)
+    for ritus_id, row_uuid in list(known.items()) + list(assigned.items()):
+        if ritus_id in local_ids or ritus_id in assigned:
+            legacy_by_uuid.setdefault(row_uuid, ritus_id)
+    return legacy_by_uuid, unresolved
+
+
+def previous_legacy_ids(cache_dir, dictionary):
+    """{legacy id: uuid} from the last pull, if it asked `?legacy_ids=`."""
+    meta_path = os.path.join(cache_dir, "%s.meta.json" % dictionary.slug)
+    path = os.path.join(cache_dir, dictionary.filename)
+    if not (os.path.isfile(meta_path) and os.path.isfile(path)):
+        return {}
+    with open(meta_path, encoding="utf-8") as handle:
+        if json.load(handle).get("legacy_source") != LEGACY_SOURCE:
+            return {}
+    assigned = set(read_ritus_ids(cache_dir, dictionary.slug))
+    return {
+        row["legacy_id"]: row["uuid"]
+        for row in read_delimited(path)
+        if row.get("legacy_id") and row.get("uuid") and row["legacy_id"] not in assigned
+    }
 
 
 def command_pull(args):
@@ -445,18 +571,29 @@ def command_pull(args):
     log("      %-22s %7s %9s" % ("dictionary", "rows", "with id"))
     log("      " + "-" * 40)
 
+    skipped = []
     for dictionary in wanted:
         try:
-            rows, rights = fetch_dictionary(base, dictionary.slug)
+            rows, rights, license_link = fetch_dictionary(base, dictionary.slug)
+            legacy_by_uuid, unknown_ids = attach_legacy_ids(
+                base, dictionary, args.local_dicts, args.cache)
+        except HTTPStatusError as error:
+            if dictionary.optional and error.status == 404:
+                skipped.append(dictionary.slug)
+                log("      %-22s %17s" % (dictionary.slug, "not on instance"))
+                continue
+            fail("%s: %s\n       nothing was written; the previous cache is intact."
+                 % (dictionary.slug, error))
         except RuntimeError as error:
             fail("%s: %s\n       nothing was written; the previous cache is intact."
                  % (dictionary.slug, error))
+        if unknown_ids:
+            log("        ! %d %s id(s) eCatalogus does not know: %s"
+                % (len(unknown_ids), ID_KEYED[dictionary.slug],
+                   ", ".join(unknown_ids[:8])))
 
-        legacy_by_uuid = attach_source_ids(rows)
-
-        # `id` (when present) is kept, but under the `legacy_id` column, never
-        # under `id` - that name is reserved for ritus's own local file, so the
-        # two are never confused with each other.
+        # eCatalogus's plain `id` is dropped: it is not ritus's numbering.
+        # `legacy_id` holds ritus's integer for the entry (see attach_legacy_ids).
         field_order = ["uuid", "legacy_id"]
         for row in rows:
             for key in row:
@@ -478,6 +615,8 @@ def command_pull(args):
                     record[key] = ""
             out_rows.append(record)
 
+        if license_link:
+            rights = dict(rights or {}, license_link=license_link)
         staged.append((dictionary, field_order, out_rows, rights, len(legacy_by_uuid)))
         totals["rows"] += len(out_rows)
         totals["with_id"] += len(legacy_by_uuid)
@@ -504,14 +643,15 @@ def command_pull(args):
             "row_count": len(out_rows),
             "rows_with_id": with_id,
         }
+        if dictionary.slug in ID_KEYED:
+            sidecar["legacy_source"] = LEGACY_SOURCE
         if rights:
-            # A TSV on disk has no HTTP headers left to carry the licence.
-            sidecar["rights"] = {
-                "license": rights.get("license"),
-                "license_url": rights.get("license_url"),
-                "attribution": rights.get("attribution"),
-                "required_statement": rights.get("required_statement"),
-            }
+            # A TSV on disk has no HTTP headers left to carry the licence, so
+            # the whole statement is kept, as published. It differs per
+            # dictionary: chant-differentiae is CC BY-NC-SA 4.0 (Differentiae
+            # Database), not eCatalogus's own licence, and must be passed on
+            # with every copy.
+            sidecar["rights"] = rights
         path = os.path.join(args.cache, "%s.meta.json" % dictionary.slug)
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(sidecar, handle, ensure_ascii=False, indent=2)
@@ -522,6 +662,8 @@ def command_pull(args):
             write_runtime_index(args.index_out, dictionary, out_rows, base)
 
     log("\n      wrote %d dictionaries to %s" % (len(staged), args.cache))
+    if skipped:
+        log("      not on this instance yet, previous cache kept: %s" % ", ".join(skipped))
     indexed = [d for d, _, _, _, _ in staged if d.slug in RUNTIME_INDEX_SLUGS]
     if indexed:
         log("      wrote %d browser index(es) to %s" % (len(indexed), args.index_out))
@@ -606,9 +748,9 @@ def resolve_value(dictionary, value, cache):
     Order matters and mirrors the server's own precedence:
       1. already a uuid   - nothing to do
       2. an integer       - looked up against the cache's own legacy_id
-                             column, which for rite-names and formulas is the
-                             id eCatalogus itself returned - the source of
-                             truth, not a guess
+                             column: eCatalogus's own `legacy_id` for the
+                             entry (`?legacy_ids=`), or the id `sync` assigned
+                             to a term created after the migration
       3. matched by name  - the same columns the server matches on
       otherwise unresolved.
     """
@@ -894,6 +1036,7 @@ def command_verify(args):
 
     missing = {}
     unknown = {}
+    stale = {}
     checked = 0
     total_rows = 0
     try:
@@ -911,6 +1054,13 @@ def command_verify(args):
                     continue
                 if not cache.entry(dictionary.slug, str(resolved).strip()):
                     unknown[column] = unknown.get(column, 0) + 1
+                    continue
+                # A uuid written from an older cache can name a different entry
+                # than the legacy id does today (the cache once held
+                # eCatalogus's plain `id` as legacy_id).
+                expected = cache.by_slug[dictionary.slug]["by_legacy"].get(str(value).strip())
+                if expected and expected != str(resolved).strip():
+                    stale[column] = stale.get(column, 0) + 1
     finally:
         connection.close()
 
@@ -927,6 +1077,11 @@ def command_verify(args):
         for column in sorted(unknown):
             log("         %-30s %6d" % (column, unknown[column]))
             problems += unknown[column]
+    if stale:
+        log("       uuids naming a different entry than the legacy id does:")
+        for column in sorted(stale):
+            log("         %-30s %6d" % (column, stale[column]))
+            problems += stale[column]
 
     if problems == 0:
         log("       OK - every dictionary value carries a uuid present in the cache.")
@@ -945,20 +1100,19 @@ def command_verify(args):
 # Every local dictionary the table editor draws its dropdowns from, and how
 # `sync` recognises a row it already has.
 #
-# Ten are keyed by NAME or SHORT NAME - a new row is just a new option, and
+# Eleven are keyed by NAME or SHORT NAME - a new row is just a new option, and
 # duplicates are avoided by normalized-name comparison.
 #
 # `rite_names.csv` and `formulas.csv` are keyed by `id` instead, because that
 # is how the table editor has always referenced them (`rite_id`, `formula_id`
-# are plain integer columns). eCatalogus publishes `id` for exactly these two
-# dictionaries, straight from the canonical instance, and for `rite_names.csv`
-# it is trustworthy as-is: it agrees with ritus's own numbering, no guessing.
+# are plain integer columns). An entry is already there when the legacy id
+# `pull` attached to it is in the file. An entry with no legacy id was created
+# in eCatalogus after the migration: it gets an id derived from its uuid (or
+# the id of a ritus-only row with the same name), recorded in RITUS_IDS_FILE.
 #
-# `formulas.csv` is listed here too, but `sync_one` will refuse to write to it:
-# eCatalogus's `id` for formulas is a plain, unrelated autoincrement that only
-# coincidentally matches ritus's numbering for the first few rows (see
-# id_scheme_trustworthy below). It stays effectively manual until eCatalogus
-# publishes the real legacy number per row, not just per queried candidate.
+# chant-differentiae is deliberately not synced: a local dictionary file would
+# hand its CC BY-NC-SA 4.0 data to every browser. ritus keeps the Differentia
+# ID as text and the upload sends it by name.
 SYNCABLE = {
     "functions.csv": ("content-functions", "name", ("id", "name", "parent_function")),
     "sections.tsv": ("sections", "name", ("id", "name")),
@@ -970,8 +1124,23 @@ SYNCABLE = {
     "season_month.tsv": ("seasons-and-months", "short_name", ("kind", "short_name", "name", "id", "types")),
     "week.tsv": ("weeks", "short_name", ("short_name", "name", "id", "types")),
     "day.tsv": ("days", "short_name", ("part", "short_name", "name", "id", "types")),
+    "chant_mode.tsv": ("chant-modes", "short_name", ("short_name", "name")),
     "rite_names.csv": ("rite-names", "id", ("id", "text", "english_translation", "votive", "section_id")),
     "formulas.csv": ("formulas", "id", ("id", "co_no", "text")),
+}
+
+# Columns `sync` also keeps current on rows the local file already has, matched
+# by name: {file: {local column: remote field}}. The column is added to the
+# file the first time the cache carries the field.
+SYNC_REFRESH = {
+    "functions.csv": {"cantus_codes": "cantus_codes"},
+}
+
+# For the two `id`-keyed files: the local and remote column holding the name,
+# used to adopt a ritus-only row instead of adding a duplicate of it.
+ID_KEYED_NAME = {
+    "rite_names.csv": ("text", "name"),
+    "formulas.csv": ("text", "text"),
 }
 
 
@@ -1009,83 +1178,130 @@ def build_id_keyed_row(filename, remote_row, legacy_id, local_dir):
     }
 
 
-# For the two `id`-keyed files: which local column and which remote field to
-# compare, to check the id scheme actually agrees before trusting it.
-ID_KEYED_CONFIRM_FIELD = {
-    "rite_names.csv": ("text", "name"),
-    "formulas.csv": ("text", "text"),
-}
+def flat_value(value):
+    """A cached cell as plain text. `pull` stores lists as JSON; ritus's files
+    hold them comma-separated ("A,ANT")."""
+    text = (value or "").strip()
+    if text.startswith("["):
+        try:
+            return ",".join(str(item) for item in json.loads(text))
+        except ValueError:
+            pass
+    return text
 
 
-def id_scheme_trustworthy(local_rows, local_col, remote_field, remote_rows, sample_size=50):
-    """Sanity-check eCatalogus's `id` against ritus's own numbering before
-    keying new rows on it.
+def ritus_id_for(row_uuid, taken):
+    """The ritus id for an entry with no legacy id, derived from its uuid.
 
-    eCatalogus publishes `id` for exactly two dictionaries. For one of them
-    it is genuinely the same numbering ritus has always used. For the other,
-    live testing found it is not: `id` is a fresh, unrelated autoincrement
-    that only coincidentally agrees for the first few rows before silently
-    diverging - trusting it would interleave thousands of rows under the
-    wrong local id. So: before adding anything, sample local rows whose `id`
-    also appears as a cached `legacy_id`, and check the descriptive text
-    agrees. Anything less than a clean match means the id scheme cannot be
-    trusted for this file, and nothing is added.
+    Derived rather than counted, so a checkout and a deployed server that each
+    run `sync` give the same entry the same id. A collision (two uuids, one
+    number) moves to the next free number.
     """
-    by_legacy = {}
-    for row in remote_rows:
-        legacy = (row.get("legacy_id") or "").strip()
-        if legacy:
-            by_legacy.setdefault(legacy, row)
-
-    candidates = [row for row in local_rows if (row.get("id") or "").strip() in by_legacy]
-    if not candidates:
-        return True, 0, 0  # nothing to check against yet; do not block on it
-
-    sample = candidates[:sample_size]
-    agree = sum(
-        1 for local_row in sample
-        if normalize(local_row.get(local_col))
-        == normalize(by_legacy[(local_row.get("id") or "").strip()].get(remote_field))
-    )
-    return agree == len(sample), agree, len(sample)
+    candidate = RITUS_ID_START + int(uuid.UUID(row_uuid).hex[:7], 16)
+    while str(candidate) in taken:
+        candidate += 1
+    return str(candidate)
 
 
-def sync_one(local_dir, filename, cache, dry_run):
+def record_ritus_ids(args, dictionary, new_ids):
+    """Persist ids `sync` handed out, and put them into the cache and the
+    browser index straight away - the next upload must resolve them without
+    waiting for another `pull`."""
+    path = os.path.join(args.cache, RITUS_IDS_FILE)
+    fresh = not os.path.isfile(path)
+    with open(path, "a", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        if fresh:
+            writer.writerow(["slug", "ritus_id", "uuid", "name", "assigned_at"])
+        for ritus_id, row_uuid, name in new_ids:
+            label = " ".join(str(name).split())[:80]  # formulas carry whole prayers
+            writer.writerow([dictionary.slug, ritus_id, row_uuid, label, now_iso()])
+
+    cache_path = os.path.join(args.cache, dictionary.filename)
+    with open(cache_path, encoding="utf-8") as handle:
+        fieldnames = next(csv.reader(handle, delimiter="\t"))
+    rows = read_delimited(cache_path)
+    by_uuid = {row_uuid: ritus_id for ritus_id, row_uuid, _ in new_ids}
+    for row in rows:
+        if row.get("uuid") in by_uuid:
+            row["legacy_id"] = by_uuid[row["uuid"]]
+    write_tsv(cache_path, fieldnames, rows)
+
+    if dictionary.slug in RUNTIME_INDEX_SLUGS:
+        meta_path = os.path.join(args.cache, "%s.meta.json" % dictionary.slug)
+        with open(meta_path, encoding="utf-8") as handle:
+            base = json.load(handle)["source"].split("/api/v1/")[0]
+        ensure_directory(args.index_out)
+        write_runtime_index(args.index_out, dictionary, rows, base)
+
+
+def rewrite_local(path, fieldnames, rows):
+    """Rewrite a local dictionary in place, same delimiter, rows in order."""
+    delimiter = "\t" if path.endswith(".tsv") else ","
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter=delimiter,
+                                extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    os.replace(temporary, path)
+
+
+def sync_one(args, filename, cache):
     """Append eCatalogus entries the local dictionary does not have yet."""
+    local_dir, dry_run = args.local_dicts, args.dry_run
     slug, key_source, columns = SYNCABLE[filename]
     index = cache.by_slug.get(slug)
     path = os.path.join(local_dir, filename)
     if index is None or not os.path.isfile(path):
         return None
 
+    with open(path, encoding="utf-8-sig") as handle:
+        header_line = handle.readline()
+    fieldnames = next(csv.reader(
+        [header_line], delimiter="\t" if filename.endswith(".tsv") else ","))
     local_rows = read_delimited(path)
     additions = []
+    new_ids = []
+    refreshed = 0
 
     if key_source == "id":
-        local_col, remote_field = ID_KEYED_CONFIRM_FIELD[filename]
-        trustworthy, agree, sampled = id_scheme_trustworthy(
-            local_rows, local_col, remote_field, index["rows"])
-        if not trustworthy:
-            return {
-                "file": filename, "slug": slug, "local": len(local_rows),
-                "added": 0, "examples": [],
-                "warning": (
-                    "id scheme does not match ritus's numbering here (%d/%d "
-                    "sampled entries disagree) - nothing added, to avoid "
-                    "duplicating rows under the wrong id" % (sampled - agree, sampled)
-                ),
-            }
+        local_col, remote_field = ID_KEYED_NAME[filename]
         existing = {(row.get("id") or "").strip() for row in local_rows}
+        known_legacy = {(row.get("legacy_id") or "").strip() for row in index["rows"]}
+        # Rows eCatalogus does not know: an entry created upstream later under
+        # the same name is the same term, and takes over that id.
+        ritus_only = {
+            normalize(row.get(local_col)): (row.get("id") or "").strip()
+            for row in local_rows
+            if (row.get("id") or "").strip() not in known_legacy
+        }
+        taken = existing | known_legacy | set(read_ritus_ids(cache.directory, slug))
         for row in index["rows"]:
             legacy_id = (row.get("legacy_id") or "").strip()
-            if not legacy_id or legacy_id in existing:
+            if legacy_id in existing:
                 continue
+            if not legacy_id:
+                name = row.get(remote_field) or ""
+                adopted = ritus_only.pop(normalize(name), None)
+                if adopted:
+                    new_ids.append((adopted, row["uuid"], name))
+                    continue
+                legacy_id = ritus_id_for(row["uuid"], taken)
+                taken.add(legacy_id)
+                new_ids.append((legacy_id, row["uuid"], name))
             additions.append(build_id_keyed_row(filename, row, legacy_id, local_dir))
             existing.add(legacy_id)
     else:
         # The editor's key column in the local file has the same meaning as
         # key_source in the cache, whatever it is called locally.
         local_key_col = "short_name" if key_source == "short_name" else "name"
+        refresh = {
+            local_col: remote_field
+            for local_col, remote_field in SYNC_REFRESH.get(filename, {}).items()
+            if index["rows"] and remote_field in index["rows"][0]
+        }
         existing = {normalize(row.get(local_key_col)) for row in local_rows}
         for row in index["rows"]:
             value = row.get(key_source)
@@ -1096,10 +1312,31 @@ def sync_one(local_dir, filename, cache, dry_run):
                 new_row["name"] = row.get("name") or row.get("title") or value
             if "short_name" in new_row:
                 new_row["short_name"] = row.get("short_name") or value
+            for local_col, remote_field in refresh.items():
+                new_row[local_col] = flat_value(row.get(remote_field))
             additions.append(new_row)
             existing.add(normalize(value))
 
-    if additions and not dry_run:
+        if refresh:
+            remote_by_key = {normalize(row.get(key_source)): row for row in index["rows"]}
+            for row in local_rows:
+                remote = remote_by_key.get(normalize(row.get(local_key_col)))
+                if remote is None:
+                    continue
+                for local_col, remote_field in refresh.items():
+                    value = flat_value(remote.get(remote_field))
+                    if (row.get(local_col) or "") != value:
+                        row[local_col] = value
+                        refreshed += 1
+            missing = [column for column in refresh if column not in fieldnames]
+            if missing:
+                fieldnames = fieldnames + missing
+                refreshed = refreshed or len(local_rows)
+
+    if not dry_run and refreshed:
+        # A changed value or a new column: rewrite, keeping every row in place.
+        rewrite_local(path, fieldnames, local_rows + additions)
+    elif additions and not dry_run:
         # Append rather than rewrite: existing rows, their order and their ids
         # are what the stored data refers to, and must not move.
         delimiter = "\t" if filename.endswith(".tsv") else ","
@@ -1115,13 +1352,16 @@ def sync_one(local_dir, filename, cache, dry_run):
         with open(path, "a", encoding="utf-8", newline="") as handle:
             if needs_newline:
                 handle.write("\n")
-            writer = csv.DictWriter(handle, fieldnames=columns, delimiter=delimiter,
+            writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter=delimiter,
                                     extrasaction="ignore", lineterminator="\n")
             for row in additions:
                 writer.writerow(row)
+    if new_ids and not dry_run:
+        record_ritus_ids(args, BY_SLUG[slug], new_ids)
 
     return {"file": filename, "slug": slug, "local": len(local_rows),
-            "added": len(additions),
+            "added": len(additions), "refreshed": refreshed,
+            "assigned": [ritus_id for ritus_id, _, _ in new_ids],
             "examples": [r.get("name") or r.get("short_name") or r.get("text")
                          for r in additions[:4]]}
 
@@ -1143,7 +1383,7 @@ def command_sync(args):
     total_added = 0
     results = []
     for filename in sorted(SYNCABLE):
-        outcome = sync_one(args.local_dicts, filename, cache, args.dry_run)
+        outcome = sync_one(args, filename, cache)
         if outcome is None:
             continue
         results.append(outcome)
@@ -1151,8 +1391,12 @@ def command_sync(args):
         examples = ", ".join(str(e) for e in outcome["examples"] if e)
         log("      %-24s %8d %7d  %s"
             % (filename, outcome["local"], outcome["added"], examples[:34]))
-        if outcome.get("warning"):
-            log("        ! %s" % outcome["warning"])
+        if outcome["refreshed"]:
+            log("        %d value(s) refreshed (%s)"
+                % (outcome["refreshed"], ", ".join(SYNC_REFRESH.get(filename, {}))))
+        if outcome["assigned"]:
+            log("        ritus ids for terms with no legacy id: %s"
+                % ", ".join(outcome["assigned"][:8]))
     log("      " + "-" * 74)
     log("      %-24s %8s %7d" % ("total", "", total_added))
 

@@ -63,6 +63,13 @@ export const ContentStructure_conv = {
     UsuariumStructure: "GENRE",
     mappingFile: "/data/mapping/subfunction_id_to_genre.tsv",
   },
+  // Every Mass/Hour has a Cantus Service (Cantus is coarser: N1-N3 -> M,
+  // M1-M3 -> MASS, I+ -> P); the reverse of CantusStructure_conv.field_office.
+  // Codes kept in comments ("Cantus office: E") do not come back.
+  mass_hour: {
+    CantusStructure: "field_office",
+    mappingFile: "/data/mapping/mass_hour_to_cantus_office.tsv",
+  },
 };
 
 export const UsuariumStructure_conv = {
@@ -123,6 +130,13 @@ export const UsuariumStructure_conv = {
   LAYER: {
     ContentStructure: "layer",
   },
+  "MASS/HOUR": {
+    ContentStructure: "mass_hour",
+    CantusStructure: "field_office",
+    mappingFile: {
+      field_office: "/data/mapping/mass_hour_to_cantus_office.tsv",
+    },
+  },
   GENRE: {
     ContentStructure: ["genre", "function_id", "subfunction_id"],
     mappingFile: {
@@ -139,10 +153,18 @@ export const UsuariumStructure_conv = {
 //               feast, mode, differentia_database, melody
 //   ignored     field_position (sequence replaces it), field_differentia (old),
 //               field_finalis, field_full_text_original, field_melody_id
-//   not a row   field_image_link (one URL per manuscript), field_imageref_from_chant
-//               (a Cantus image node id, not a page number - see the report)
+//   page number field_imageref_from_chant -> digital_page_number. The Cantus import
+//               replaces the image node id with the page's position in the gallery
+//               order (weight, then file name) before converting.
+//   not a row   field_image_link (one URL per manuscript; the first page's link
+//               stands for the whole manuscript)
 //   sequence    handled in Converter.jsx: rows are sorted by folio + per-folio
 //               sequence and numbered 1..n as sequence_in_ms.
+// Cantus Services with no eCatalogus Mass/Hour: an ("in evangelio") antiphon,
+// a chapter, a memorial, Historia antiphons, other, unknown. Not hours, so they
+// go to comments instead of a MassHour row.
+const CANTUS_OFFICE_IN_COMMENTS = ["E", "CA", "R", "H", "X", "?"];
+
 export const CantusStructure_conv = {
   field_folio: {
     ContentStructure: "where_in_ms_from",
@@ -153,16 +175,25 @@ export const CantusStructure_conv = {
   field_rubrics: {
     ContentStructure: "subrite_name_from_ms",
   },
+  // Cantus Services that are not a Mass/Hour (see field_office) are kept here.
   field_notes_chant: {
     ContentStructure: "comments",
+    mappingFunction: (row) => {
+      const notes = String(row.field_notes_chant ?? "").trim();
+      const office = String(row.field_office ?? "").trim();
+      const kept = CANTUS_OFFICE_IN_COMMENTS.includes(office) ? `Cantus office: ${office}` : "";
+      return [notes, kept].filter(Boolean).join("; ");
+    },
   },
-  // Every Cantus ID is kept as the edition index.
+  // eCatalogus keeps it as Content.cantus_id.
   field_cantus_id: {
-    ContentStructure: "edition_index",
+    ContentStructure: "cantus_id",
   },
-  // Cantus Office codes (V, C, M, L, P ...) are not eCatalogus Mass/Hour codes.
-  // Only the codes that mean the same in both are mapped; the rest stay empty
-  // until eCatalogus decides how to hold Cantus offices.
+  // Cantus Service codes (cantusdatabase.org/services) are not eCatalogus
+  // Mass/Hour codes, even where the letter is the same: Cantus V is First
+  // Vespers (eCatalogus V1), not eCatalogus V "Vespers (single)". MASS and D
+  // go to the "(unspecified)" rows; the rest are kept in comments (above).
+  // The reverse (mass_hour -> field_office) is complete, see ContentStructure_conv.
   field_office: {
     ContentStructure: "mass_hour",
     mappingFile: "/data/mapping/cantus_office_to_mass_hour.tsv",
@@ -174,11 +205,22 @@ export const CantusStructure_conv = {
     ContentStructure: "function_id",
     mappingFile: "/data/mapping/cantus_genre_to_function_id.tsv",
   },
-  // Any value in Marginalia (Left/Right/Top/Bottom/Added) means the chant was
-  // written in the margin, i.e. added later.
+  // Marginalia codes (Cantus description): L, R, T, B = left/right/top/bottom
+  // margin, A = added, P = palimpsest, plus any other entry (also junk like
+  // "added" or "L01") -> ADDED. Only X (erased, still legible) is not an
+  // addition and stays empty.
   field_marginalia: {
     ContentStructure: "original_or_added",
-    mappingFunction: (row) => (String(row.field_marginalia ?? "").trim() ? "ADDED" : ""),
+    mappingFunction: (row) => {
+      const v = String(row.field_marginalia ?? "").trim();
+      if (!v || v.toUpperCase() === "X") return "";
+      return "ADDED";
+    },
+  },
+  // Page number in the project's page list (set by the Cantus import from the
+  // gallery order, see pageNumbersForSource); empty when the page is unknown.
+  field_imageref_from_chant: {
+    ContentStructure: "digital_page_number",
   },
   // Feast -> rite_id of the standardised rite name. Only feasts that already
   // exist in eCatalogus resolve; the rest are listed in 02a_rite_names_to_create.tsv.
@@ -186,8 +228,10 @@ export const CantusStructure_conv = {
     ContentStructure: "rite_id",
     mappingFile: "/data/mapping/cantus_feast_to_rite_id.tsv",
   },
+  // The Cantus database has trailing spaces in some modes ("1   ").
   field_mode: {
     ContentStructure: "chant_mode",
+    mappingFunction: (row) => String(row.field_mode ?? "").trim(),
   },
   field_differentia_database: {
     ContentStructure: "chant_differentia",

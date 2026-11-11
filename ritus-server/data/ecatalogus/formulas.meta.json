@@ -3,13 +3,22 @@
   "model": "indexerapp.Formulas",
   "source": "https://ecatalogus.ispan.pl/api/v1/dictionaries/formulas/",
   "site_name": "eCatalogus",
-  "fetched_at": "2026-08-28T08:37:34+00:00",
+  "fetched_at": "2026-11-11T14:23:14+00:00",
   "row_count": 13234,
   "rows_with_id": 13234,
+  "legacy_source": "legacy_ids",
   "rights": {
-    "license": "CC-BY-4.0",
-    "license_url": "https://creativecommons.org/licenses/by/4.0/",
-    "attribution": "Data from eCatalogus, Instytut Sztuki Polskiej Akademii Nauk (PAN). Used under CC BY 4.0.",
-    "required_statement": "Data from eCatalogus, Instytut Sztuki Polskiej Akademii Nauk (PAN). Used under CC BY 4.0."
+    "license": "CC-BY-NC-4.0",
+    "license_name": "Creative Commons Attribution-NonCommercial 4.0 International",
+    "license_url": "https://creativecommons.org/licenses/by-nc/4.0/",
+    "copyright": "Copyright (c) 2024-2026 Instytut Sztuki Polskiej Akademii Nauk (PAN) - Polish Academy of Sciences.",
+    "rights_holder": "Instytut Sztuki Polskiej Akademii Nauk (PAN)",
+    "rights_holder_url": "https://ispan.pl/",
+    "required_statement": "Controlled vocabularies from eCatalogus, Instytut Sztuki Polskiej Akademii Nauk (PAN). Used under CC BY-NC 4.0; not for commercial use.",
+    "attribution": "Controlled vocabularies from eCatalogus, Instytut Sztuki Polskiej Akademii Nauk (PAN). Used under CC BY-NC 4.0; not for commercial use.",
+    "accessed": "2026-11-11T14:23:12.241091+00:00",
+    "source": "https://ecatalogus.ispan.pl/api/v1/dictionaries/formulas/?limit=1000&offset=13000",
+    "recommended_citation": "eCatalogus. Instytut Sztuki Polskiej Akademii Nauk (PAN). accessed 2026-11-11. https://ecatalogus.ispan.pl/api/v1/dictionaries/formulas/?limit=1000&offset=13000. Licensed under CC-BY-NC-4.0.",
+    "license_link": "https://creativecommons.org/licenses/by-nc/4.0/"
   }
 }

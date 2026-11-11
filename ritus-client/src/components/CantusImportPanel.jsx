@@ -29,6 +29,7 @@ import {
   parseCantusExport,
   cantusRowsForSource,
   pagesForSource,
+  pageNumbersForSource,
   pageTextsForSource,
   projectNameForSource,
 } from "../utils/cantusImport";
@@ -122,7 +123,7 @@ const CantusImportPanel = ({ onProjectsCreated, onBusyChange, onClose }) => {
     });
 
     if (fillTable) {
-      let rows = cantusRowsForSource(chants);
+      let rows = cantusRowsForSource(chants, toContent ? pageNumbersForSource(source, chants) : null);
       if (toContent) {
         rows = await convertRows({
           sourceRows: rows,

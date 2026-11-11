@@ -1,0 +1,9 @@
+{
+  "applied_at": "2026-11-10T18:50:57+00:00",
+  "database": "/Users/lukasz/Developer/ritus_plus/ritus-server/instance/projects.db",
+  "rows_updated": 1215,
+  "values_already_correct": 0,
+  "per_column": {
+    "formula_id": 1215
+  }
+}

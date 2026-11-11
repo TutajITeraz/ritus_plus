@@ -1,0 +1,15 @@
+{
+  "mapped_at": "2026-11-10T18:50:52+00:00",
+  "database": "/Users/lukasz/Developer/ritus_plus/ritus-server/instance/projects.db",
+  "cache": "/Users/lukasz/Developer/ritus_plus/ritus-server/data/ecatalogus",
+  "content_rows": 34792,
+  "totals": {
+    "by-id": 712,
+    "by-name": 0,
+    "already-uuid": 0,
+    "unresolved": 0
+  },
+  "columns": {
+    "formula_id": 712
+  }
+}

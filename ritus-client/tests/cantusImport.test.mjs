@@ -85,3 +85,20 @@ console.log("cantusImport tests passed");
   }
 }
 console.log("page text tests passed");
+
+// ---- digital page numbers
+{
+  const { pageNumbersForSource, cantusRowsForSource } = await import(path.join(u, "cantusImport.js"));
+  const src = { images: [{ nid: 10, url: "u" }, { nid: 11, url: "" }, { nid: 12, url: "u" }, { nid: 13, url: "u" }] };
+  const ch = [
+    { folio: "001r", sequence: 1, full_text: "a", image_nid: 10 },
+    { folio: "001v", sequence: 1, full_text: "b", image_nid: 12 },
+    { folio: "001v", sequence: 2, full_text: "c", image_nid: null }, // folio majority
+    { folio: "009r", sequence: 1, full_text: "d", image_nid: null }, // unknown -> empty
+    { folio: "002r", sequence: 1, full_text: "e", image_nid: 11 },   // image without file -> empty
+  ];
+  const rows = cantusRowsForSource(ch, pageNumbersForSource(src, ch));
+  const by = Object.fromEntries(rows.map((r) => [r.field_full_text, r.field_imageref_from_chant]));
+  assert.deepEqual(by, { a: "1", b: "2", c: "2", d: "", e: "" });
+  console.log("page numbers OK");
+}

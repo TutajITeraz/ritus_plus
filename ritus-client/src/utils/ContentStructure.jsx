@@ -473,16 +473,29 @@ const ContentStructure = [
     validationFunction: validateSelectOrList,
   },
   // --- Fields for chants (filled by the Cantus Index conversion) ---
-  // eCatalogus has no counterpart yet: chant_mode and chant_differentia will
-  // become dictionaries, melody a UTF-8 text field (see ecatalogus_import_cantus/).
-  // They are kept as plain text until then and are not sent by the eCatalogus upload.
+  // Sent to eCatalogus as Content.cantus_id, chant_mode_id (by short name),
+  // chant_differentia_id (Differentiae Database ID, by short name) and melody
+  // (Volpiano). chant_mode.tsv is kept current by ecatalogus_dicts.py sync;
+  // the differentiae stay text, see SYNCABLE there.
   {
-    name: "chant_mode",
-    display_name: "Chant Mode",
+    name: "cantus_id",
+    display_name: "Cantus ID",
     type: "text",
     editable: true,
     can_be_null: true,
     value: "",
+  },
+  {
+    name: "chant_mode",
+    display_name: "Chant Mode",
+    type: "select",
+    dictionary: "chant_mode.tsv",
+    dictionary_key_col: "short_name",
+    dictionary_display_col: "name",
+    dictionary_export_col: "short_name",
+    editable: true,
+    can_be_null: true,
+    validationFunction: validateSelectOrList,
   },
   {
     name: "chant_differentia",

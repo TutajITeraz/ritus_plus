@@ -21,12 +21,17 @@ NOTES:
     That column is also being removed from the API. It is never read here.
 
     So, in order:
-      1. `<column>_uuid` on the row, written by the migration script - used as is;
-      2. a value that already is a uuid - used as is;
-      3. a name or short name - sent verbatim, because the bulk importer resolves
+      1. a rite or formula legacy integer the local dictionary knows - resolved
+         against it, even when the row carries a `<column>_uuid`. The cache
+         once held eCatalogus's plain `id` as the legacy id, which is a
+         different number for rite names from 3389 on and for nearly every
+         formula, so a `_uuid` written from it may name the wrong entry;
+      2. `<column>_uuid` on the row, written by the migration script;
+      3. a value that already is a uuid - used as is;
+      4. a name or short name - sent verbatim, because the bulk importer resolves
          those itself, case-insensitively, against the same columns for every
          instance. Nothing is downloaded and nothing can be mis-matched;
-      4. a legacy integer - resolved against the local cache in
+      5. any other legacy value - resolved against the local cache in
          /data/ecatalogus/, which is pulled from the canonical eCatalogus
          instance. Only three vocabularies ever need this.
 
@@ -246,6 +251,22 @@ export const FIELD_MAP = [
   // described yet cannot take this field at all. See MUSIC_NOTATION_FIELD.
   { from: "music_notation_id", to: "music_notation_id", send: "name", slug: "music-notation-names" },
 
+  // Chant fields (filled by the Cantus conversion). The mode is a Cantus code
+  // ("1".."8", "2T", "r", "*" ...); values outside the Cantus description that
+  // occur in the data are left out with a warning, because the importer
+  // rejects them. The differentia is a Differentiae Database ID ("118a").
+  {
+    from: "chant_mode",
+    to: "chant_mode_id",
+    send: "name",
+    slug: "chant-modes",
+    dropValues: ["-", "G", "F", "E", "P", "0"],
+    dropReason: "Not a Cantus mode code; sent empty.",
+  },
+  { from: "chant_differentia", to: "chant_differentia_id", send: "name", slug: "chant-differentiae" },
+  { from: "cantus_id", to: "cantus_id", kind: "text" },
+  { from: "melody", to: "melody", kind: "text" },
+
   // Resolved locally: ritus holds a legacy integer (or, for text
   // standarization, a Usuarium id) that the importer cannot match on.
   { from: "formula_id", to: "formula_id", send: "uuid", slug: "formulas" },
@@ -278,10 +299,14 @@ const normalize = (value) => String(value).trim().toLowerCase();
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// Vocabularies whose ritus integer is checked against the local dictionary
+// even when the row already carries a migrated `_uuid` (see the header).
+const LEGACY_CHECKED = new Set(["rite-names", "formulas"]);
+
 /*
  * Which local indexes this table needs. Only the three `send: "uuid"`
  * vocabularies have one, and only when a row holds a value that is not already
- * resolved.
+ * resolved - or, for rite names and formulas, any legacy integer at all.
  */
 export const requiredIndexes = (rows) => {
   const needed = new Set();
@@ -289,8 +314,10 @@ export const requiredIndexes = (rows) => {
     if (field.send !== "uuid") continue;
     const wanted = rows.some((row) => {
       if (isEmpty(row[field.from])) return false;
+      const value = String(row[field.from]).trim();
+      if (LEGACY_CHECKED.has(field.slug) && /^\d+$/.test(value)) return true;
       if (!isEmpty(row[`${field.from}_uuid`])) return false;
-      return !UUID_RE.test(String(row[field.from]).trim());
+      return !UUID_RE.test(value);
     });
     if (wanted) needed.add(field.slug);
   }
@@ -342,9 +369,20 @@ export const mapRowsForUpload = (rows, indexes = {}) => {
       if (isEmpty(raw)) continue;
       const value = String(raw).trim();
 
+      if (field.dropValues?.includes(value)) {
+        warn(field.from, value, field.dropReason);
+        continue;
+      }
+
       if (field.send) {
+        const legacy = LEGACY_CHECKED.has(field.slug) && /^\d+$/.test(value)
+          ? indexes[field.slug]?.byLegacyId?.[value]
+          : undefined;
+        if (legacy) {
+          item[field.to] = legacy;
+          continue;
+        }
         // The migration script writes <column>_uuid beside the legacy value.
-        // When it is there it is authoritative and nothing else is consulted.
         const migrated = row[`${field.from}_uuid`];
         if (!isEmpty(migrated)) {
           item[field.to] = String(migrated).trim();

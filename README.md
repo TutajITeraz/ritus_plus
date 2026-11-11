@@ -51,6 +51,29 @@ ritus-client/public/data/rite_names.csv in format:
 ```
 
 
+### Licences of the data files
+
+The dictionaries and mapping files are **not in this repository on purpose**:
+`ritus-client/public/data/` and `ritus-server/data/ecatalogus/` (eCatalogus
+dictionaries, currently CC BY-NC 4.0 and no longer CC BY), the mapping files
+under `public/data/mapping/` and the Cantus import data (`ecatalogus_import_cantus/`)
+come from different sources and may each carry a different licence. Examples:
+the eCatalogus dictionaries are non-commercial, and the Differentiae Database
+(`chant-differentiae`, CC BY-NC-SA 4.0) needs attribution and share-alike, so it
+stays in the server-side copy and is never sent to browsers. Every
+`*.meta.json` next to a dictionary keeps the `rights` and the `Link` header of
+its source. The melody list (eCatalogus `Melody` table) is a copy of Cantus Index melodies:
+list <https://cantusindex.org/melodies-list> (2289 melodies, `?page=0..22`),
+full Volpiano on `https://cantusindex.org/melody/<ID>`. There is no export or
+API for it, and neither the download script nor the downloaded list is kept in
+this repository. Licence: CC BY-NC-SA 4.0 (attribution to Cantus Index,
+non-commercial, share-alike); the Volpiano font has its own credit
+(© fawe, courtesy of D. Hiley and the University of Regensburg).
+
+Check the licence of each file before you publish or redistribute
+a build that contains them.
+
+
 ritus-server/secret_user_api_key.py (key for OpenAI) in format:
 ```
 user_api_key = "?????????"

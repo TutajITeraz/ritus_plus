@@ -44,6 +44,8 @@ export const convertRows = async ({
       });
 
       for (const [sourceField, mapping] of Object.entries(conversionMap)) {
+        // A map can describe several targets; skip entries for other ones.
+        if (!mapping[targetStructureName]) continue;
         const targetField = Array.isArray(mapping[targetStructureName])
           ? mapping[targetStructureName]
           : [mapping[targetStructureName]];

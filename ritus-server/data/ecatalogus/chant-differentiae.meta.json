@@ -1,0 +1,23 @@
+{
+  "slug": "chant-differentiae",
+  "model": "indexerapp.ChantDifferentia",
+  "source": "https://ecatalogus.ispan.pl/api/v1/dictionaries/chant-differentiae/",
+  "site_name": "eCatalogus",
+  "fetched_at": "2026-11-11T14:23:14+00:00",
+  "row_count": 1279,
+  "rows_with_id": 0,
+  "rights": {
+    "license": "CC-BY-NC-SA-4.0",
+    "license_name": "Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International",
+    "license_url": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+    "copyright": "Copyright (c) 2019 Rebecca Shaw.",
+    "rights_holder": "Rebecca Shaw",
+    "rights_holder_url": "https://differentiaedatabase.ca",
+    "required_statement": "Shaw, Rebecca. Differentiae Database. 2019. https://differentiaedatabase.ca. Licensed under CC BY-NC-SA 4.0.",
+    "attribution": "Shaw, Rebecca. Differentiae Database. 2019. https://differentiaedatabase.ca. Licensed under CC BY-NC-SA 4.0.",
+    "accessed": "2026-11-11T14:23:14.687027+00:00",
+    "source": "https://ecatalogus.ispan.pl/api/v1/dictionaries/chant-differentiae/?limit=1000&offset=1000",
+    "recommended_citation": "Shaw, Rebecca. Differentiae Database. 2019. https://differentiaedatabase.ca. Licensed under CC BY-NC-SA 4.0.",
+    "license_link": "https://creativecommons.org/licenses/by-nc-sa/4.0/"
+  }
+}

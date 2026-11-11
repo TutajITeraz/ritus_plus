@@ -15,13 +15,28 @@ const romanToInt = (s) => {
   return total;
 };
 
-// "001r" -> 1.0, "001v" -> 1.5, "12" -> 12, "12.2" -> 12.2 (kept as is),
-// "IV" -> front matter, sorted before folio 1. Anything else -> null.
+// Letters after the number that are not r/v mark unnumbered leaves following
+// that folio (Cantus: "124w", "124x", "005xr", "089zv"). Map them into
+// (0.5, 1) in alphabetical order, so they sort after the verso of the
+// numbered folio and before the next one.
+const extraLeafOffset = (suffix) => {
+  let frac = 0;
+  for (let i = 0; i < suffix.length; i++) {
+    frac += (suffix.charCodeAt(i) - 96) / 27 ** (i + 1);
+  }
+  return 0.5 + 0.49 * frac;
+};
+
+// "001r" -> 1.0, "001v" -> 1.5, "001w" -> 1.5x (after 001v), "12" -> 12,
+// "12.2" -> 12.2 (kept as is), "IV" -> front matter, sorted before folio 1.
+// Anything else -> null.
 export const folioSortKey = (folio) => {
   const s = String(folio ?? "").trim().toLowerCase();
   if (!s) return null;
   let m = s.match(/^(\d+)\s*([rv])$/);
   if (m) return Number(m[1]) + (m[2] === "v" ? 0.5 : 0);
+  m = s.match(/^(\d+)([a-z]+)$/);
+  if (m) return Number(m[1]) + extraLeafOffset(m[2]);
   m = s.match(/^\d+(\.\d+)?$/);
   if (m) return Number(s);
   if (/^[ivxlcdm]+$/.test(s)) return romanToInt(s) - 10000;

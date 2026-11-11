@@ -61,8 +61,16 @@ export const chantToCantusRow = (c) => ({
 });
 
 // Rows in book order (folio, then per-folio sequence), ready for convertRows.
-export const cantusRowsForSource = (chants) =>
-  sortCantusRows(chants.map(chantToCantusRow));
+// With `pageNumbers` (see pageNumbersForSource) field_imageref_from_chant holds
+// the page's number in the project instead of the Cantus image node id.
+export const cantusRowsForSource = (chants, pageNumbers = null) =>
+  sortCantusRows(
+    chants.map((c) => {
+      const row = chantToCantusRow(c);
+      if (pageNumbers) row.field_imageref_from_chant = pageNumbers.get(c) ?? "";
+      return row;
+    })
+  );
 
 // File name without extension: the image name in Ritus+ (and the page label).
 const pageLabel = (label) =>
@@ -81,6 +89,32 @@ export const pagesForSource = (source, texts = null) =>
       url: img.url,
       ...(texts && texts.get(img.nid) ? { text: texts.get(img.nid) } : {}),
     }));
+
+// Position (1..n) of every chant's page in the project's page list, i.e. among
+// the source's images that have a file, in the export's gallery order. A chant
+// without image_nid gets the page that the other chants of its folio are on;
+// chants whose folio has no page stay unnumbered (we never guess).
+// Returns Map(chant object -> number).
+export const pageNumbersForSource = (source, chants) => {
+  const pos = new Map();
+  (source.images || []).filter((i) => i.url).forEach((img, i) => pos.set(img.nid, i + 1));
+  const votes = new Map();
+  for (const c of chants) {
+    if (!c.folio || !pos.has(c.image_nid)) continue;
+    if (!votes.has(c.folio)) votes.set(c.folio, new Map());
+    const v = votes.get(c.folio);
+    v.set(c.image_nid, (v.get(c.image_nid) || 0) + 1);
+  }
+  const numbers = new Map();
+  for (const c of chants) {
+    let n = pos.get(c.image_nid);
+    if (n == null && votes.has(c.folio)) {
+      n = pos.get([...votes.get(c.folio).entries()].sort((a, b) => b[1] - a[1])[0][0]);
+    }
+    if (n != null) numbers.set(c, String(n));
+  }
+  return numbers;
+};
 
 // The Transcription text of a page is its chants' full texts, one after another,
 // each closed with the prayer separator (the same markup the transcription
