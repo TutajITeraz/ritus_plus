@@ -1199,3 +1199,108 @@ export const getBulkAiAutofixStatus = async () => {
 export const cancelBulkAiAutofix = async () => {
   await apiRequest(`${SERVER_URL}/api/projects/ai-autofix`, { method: "DELETE" });
 };
+
+// --- Layout analysis & photogrammetry ---------------------------------------
+
+const jsonOrThrow = async (response, fallback) => {
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.error || fallback);
+  }
+  return response.json();
+};
+
+// Runs the (non-AI) layout analysis of one image on the server and stores
+// the result on the image. Returns {layout, px_per_mm, scale_source, ...}.
+export const analyzeImageLayout = async (imageId) => {
+  const response = await apiRequest(`${SERVER_URL}/api/images/${imageId}/layout`, { method: "POST" });
+  return jsonOrThrow(response, "Layout analysis failed");
+};
+
+// The stored layout (layout is null when the image was never analysed).
+export const fetchImageLayout = async (imageId) => {
+  const response = await apiRequest(`${SERVER_URL}/api/images/${imageId}/layout`);
+  return jsonOrThrow(response, "Failed to load the layout");
+};
+
+// Saved photogrammetry segments, or segments on the detected leaf edges.
+export const fetchPhotogrammetry = async (imageId) => {
+  const response = await apiRequest(`${SERVER_URL}/api/images/${imageId}/photogrammetry`);
+  return jsonOrThrow(response, "Failed to load photogrammetry data");
+};
+
+// {phys_width_mm, phys_height_mm, px_per_mm, scale_source, segments, apply_to_project}
+export const saveImageScale = async (imageId, data) => {
+  const response = await apiRequest(`${SERVER_URL}/api/images/${imageId}/scale`, {
+    method: "PUT",
+    body: JSON.stringify(data),
+  });
+  return jsonOrThrow(response, "Failed to save the scale");
+};
+
+// --- Layout of a whole manuscript ------------------------------------------
+
+// {rows, groups, job, pages, analyzed, stale, ...} - the table is computed by
+// the server from the stored page analyses with the current scales.
+export const fetchLayoutSummary = async (projectId) => {
+  const response = await apiRequest(`${SERVER_URL}/api/projects/${projectId}/layout-summary`);
+  return jsonOrThrow(response, "Failed to load the manuscript layout");
+};
+
+// Queue the analysis of every page of one manuscript (force: re-analyse
+// pages that already have a current analysis).
+export const startManuscriptLayout = async (projectId, force = false) => {
+  const response = await apiRequest(`${SERVER_URL}/api/projects/${projectId}/layout-analysis`, {
+    method: "POST",
+    body: JSON.stringify({ force }),
+  });
+  return jsonOrThrow(response, "Failed to start the layout analysis");
+};
+
+export const cancelManuscriptLayout = async (projectId) => {
+  const response = await apiRequest(`${SERVER_URL}/api/projects/${projectId}/layout-analysis`, { method: "DELETE" });
+  return jsonOrThrow(response, "Failed to stop the layout analysis");
+};
+
+// Group the pages again from the stored analyses (no new analysis).
+export const regroupManuscriptLayout = async (projectId) => {
+  const response = await apiRequest(`${SERVER_URL}/api/projects/${projectId}/layout-summary/regroup`, { method: "POST" });
+  return jsonOrThrow(response, "Failed to group the pages");
+};
+
+// Queue several manuscripts at once.
+export const queueLayoutAnalysis = async (projectIds, force = false) => {
+  const response = await apiRequest(`${SERVER_URL}/api/layout-analysis/queue`, {
+    method: "POST",
+    body: JSON.stringify({ project_ids: projectIds, force }),
+  });
+  return jsonOrThrow(response, "Failed to queue the layout analysis");
+};
+
+export const fetchLayoutQueue = async () => {
+  const response = await apiRequest(`${SERVER_URL}/api/layout-analysis/queue`);
+  return jsonOrThrow(response, "Failed to load the layout queue");
+};
+
+// Download an authenticated server file (zip, png) under the server's name
+// (Content-Disposition), or `fallbackName`.
+export const downloadServerFile = async (path, fallbackName) => {
+  const response = await apiRequest(`${SERVER_URL}${path}`);
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.error || "Download failed");
+  }
+  const blob = await response.blob();
+  const cd = response.headers.get("Content-Disposition") || "";
+  const m = cd.match(/filename="?([^";]+)"?/);
+  const name = m ? m[1] : fallbackName;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  return name;
+};

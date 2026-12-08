@@ -6,6 +6,7 @@ import hashlib
 import logging
 import logging.handlers
 import json
+import math
 import re
 import random
 from dataclasses import replace
@@ -14,7 +15,7 @@ import torch
 import numpy as np
 import webbrowser
 from urllib.parse import urlparse
-from flask import Flask, request, jsonify, send_from_directory, Response
+from flask import Flask, request, jsonify, send_from_directory, Response, make_response
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager, jwt_required, create_access_token, get_jwt_identity
 from PIL import Image as PILImage
@@ -27,7 +28,7 @@ from flask_caching import Cache
 from config import SERVER_URL, ADMIN_USERNAME, ADMIN_PASSWORD, SECRET_KEY
 
 # Importy lokalne
-from models import db, User, Project, ProjectSharing, Image, Content, BatchProcessing, BulkAiJob, IiifDownloadJob, BatchTranscribeJob, ClaudeKey, ClaudeKeyShare, ClaudeUsage
+from models import db, User, Project, ProjectSharing, Image, Content, BatchProcessing, BulkAiJob, IiifDownloadJob, BatchTranscribeJob, ClaudeKey, ClaudeKeyShare, ClaudeUsage, LayoutJob
 from download_iiif import run_iiif_download, build_local_manifest, local_manifest_path, local_texts_path, LOCAL_MANIFEST_SCHEME
 from transcription_autofix import apply_autofix
 from memory_governor import MemoryGovernor, available_memory_mb, process_rss_mb
@@ -269,7 +270,9 @@ CORS(app, resources={
     r"/api/*": {
         "origins": "*",
         "allow_headers": ["Content-Type", "Authorization"],
-        "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+        "methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        # downloads (layout diagrams, zip) carry their file name here
+        "expose_headers": ["Content-Disposition"],
     }
 })
 
@@ -331,12 +334,24 @@ _ADDED_JOB_COLUMNS = {
         "red_sensitivity": "FLOAT",
         "red_sensitivity_source": "VARCHAR(10)",
         "table_structure": "VARCHAR(20) NOT NULL DEFAULT 'content'",
+        "page_width_mm": "FLOAT",
+        "page_height_mm": "FLOAT",
+        "px_per_mm": "FLOAT",
+        "layout_summary_json": "TEXT",
+        "layout_summary_at": "DATETIME",
     },
     "image": {
         "human_edited": "BOOLEAN DEFAULT 0",
         "auto_transcribed_text": "TEXT",
         "model_name": "VARCHAR(100)",
         "auto_transcribed_at": "DATETIME",
+        "phys_width_mm": "FLOAT",
+        "phys_height_mm": "FLOAT",
+        "px_per_mm": "FLOAT",
+        "scale_source": "VARCHAR(10)",
+        "photogrammetry_json": "TEXT",
+        "layout_json": "TEXT",
+        "layout_analyzed_at": "DATETIME",
     },
 }
 
@@ -431,6 +446,13 @@ def reconcile_stale_jobs():
         for job in ai_stale:
             job.status = STATUS_INTERRUPTED
             job.error_message = "Server restarted during AI autofix - continuing from page %s." % ((job.done or 0) + 1)
+        # Layout analysis is a queue: a job cut short simply goes back in it
+        # (pages already analysed are not analysed again).
+        layout_stale = LayoutJob.query.filter(LayoutJob.status == "running").all()
+        for job in layout_stale:
+            job.status = "pending"
+        if layout_stale:
+            db.session.commit()
         if batch_stale or ai_stale:
             db.session.commit()
             logger.warning("Startup reconciliation: marked %d table analysis(es) and %d AI autofix job(s) as interrupted",
@@ -1009,6 +1031,7 @@ def _transcribe_image_by_claude(image_id, model_name, user_id, add_page_break):
     if not image_record.human_edited:
         image_record.transcribed_text = final_text
     db.session.commit()
+    _layout_after_transcription(image_record)
     return {"text": transcribed_text, "lines": []}
 
 
@@ -1299,6 +1322,8 @@ def _transcribe_image_by_id(image_id, model_name, ignore_edges=False, add_page_b
     if not image_record.human_edited:
         image_record.transcribed_text = final_text
     db.session.commit()
+    # Side effect: the page's layout (columns, lines, ruling) is stored too
+    _layout_after_transcription(image_record)
 
     return {"text": transcribed_text, "lines": new_lines}
 
@@ -2935,6 +2960,9 @@ def format_projects(projects, current_user, with_stats=True):
             "red_sensitivity": p.red_sensitivity,
             "red_sensitivity_source": p.red_sensitivity_source,
             "table_structure": p.table_structure or "content",
+            "page_width_mm": p.page_width_mm,
+            "page_height_mm": p.page_height_mm,
+            "px_per_mm": p.px_per_mm,
             "iiif_download_job": {
                 "status": iiif_job.status,
                 "current_page": iiif_job.current_page,
@@ -3395,6 +3423,11 @@ def get_project_images(project_id):
             "human_edited": bool(img.human_edited),
             "auto_transcribed_text": img.auto_transcribed_text,
             "model_name": img.model_name,
+            "phys_width_mm": img.phys_width_mm,
+            "phys_height_mm": img.phys_height_mm,
+            "px_per_mm": img.px_per_mm,
+            "scale_source": img.scale_source,
+            "has_layout": img.layout_analyzed_at is not None,
         } for img in images]
         logger.info(f"Retrieved {len(images)} images for project ID {project_id} by user {current_user.username}")
         return jsonify(result)
@@ -3602,6 +3635,605 @@ def overwrite_image_with_auto(image_id):
     except Exception as e:
         logger.error(f"Error in overwrite_image_with_auto for ID {image_id}: {str(e)}")
         return jsonify({"error": "Internal server error"}), 500
+
+# --- Layout analysis & photogrammetry --------------------------------------
+
+def _image_scale(image):
+    """(px_per_mm, source) for an image: its own calibration, else the
+    manuscript's usual scale, else (None, None)."""
+    if image.px_per_mm:
+        return image.px_per_mm, "image"
+    project = Project.query.get(image.project_id)
+    if project and project.px_per_mm:
+        return project.px_per_mm, "project"
+    return None, None
+
+
+def _layout_payload(image, layout):
+    """An image's stored layout for the client. Lengths are stored in px; the
+    mm block is computed here with the scale the image has *now*, so a
+    photogrammetry done after the analysis needs no re-analysis."""
+    import layout_analysis
+    ppm, source = _image_scale(image)
+    project = Project.query.get(image.project_id)
+    if layout is not None:
+        layout = dict(layout)
+        layout.pop("mm", None)
+        layout["px_per_mm"] = ppm
+        mm = layout_analysis.mm_block(layout, ppm)
+        if mm:
+            layout["mm"] = mm
+    group = None
+    if project is not None:
+        summary = _load_layout_summary(project)
+        if summary:
+            group = summary.get("assign", {}).get(str(image.id))
+    return {
+        "image_id": image.id,
+        "image_name": image.name,
+        "manuscript": project.name if project else None,
+        "layout": layout,
+        "schematic": layout_analysis.schematic_geometry(layout) if layout else None,
+        "group": group,
+        "outdated": bool(layout) and layout.get("version") != layout_analysis.ALGORITHM_VERSION,
+        "analyzed_at": image.layout_analyzed_at.isoformat() if image.layout_analyzed_at else None,
+        "px_per_mm": ppm,
+        "scale_source": source,
+        "phys_width_mm": image.phys_width_mm or (project.page_width_mm if project else None),
+        "phys_height_mm": image.phys_height_mm or (project.page_height_mm if project else None),
+    }
+
+
+def _run_layout_analysis(image, commit=True):
+    """Analyse one image and store the result on it (in px - see
+    _layout_payload for mm). Returns the layout."""
+    import layout_analysis
+    layout = layout_analysis.analyze_layout(image.original, name=image.name)
+    image.layout_json = json.dumps(layout)
+    image.layout_analyzed_at = _datetime.utcnow()
+    if commit:
+        db.session.commit()
+    return layout
+
+
+def _layout_is_current(image):
+    import layout_analysis
+    if not image.layout_json:
+        return False
+    try:
+        return json.loads(image.layout_json).get("version") == layout_analysis.ALGORITHM_VERSION
+    except ValueError:
+        return False
+
+
+def _layout_after_transcription(image):
+    """Every transcription also leaves the page's layout in the database (no
+    AI, about a second per page). Never fails the transcription: a page the
+    analysis cannot read is logged and left without a layout."""
+    try:
+        if not _layout_is_current(image) and os.path.exists(image.original):
+            _run_layout_analysis(image)
+    except Exception:
+        db.session.rollback()
+        logger.exception("Layout analysis after the transcription of image %s failed", image.id)
+
+
+@app.route("/api/images/<int:image_id>/layout", methods=["POST"])
+@jwt_required()
+def analyze_image_layout(image_id):
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    image = Image.query.get_or_404(image_id)
+    if not check_project_access(image.project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    if not os.path.exists(image.original):
+        return jsonify({"error": "Image file not found"}), 404
+    try:
+        layout = _run_layout_analysis(image)
+    except Exception as e:
+        logger.exception("Layout analysis failed for image %s", image_id)
+        return jsonify({"error": f"Layout analysis failed: {e}"}), 500
+    return jsonify(_layout_payload(image, layout))
+
+
+@app.route("/api/images/<int:image_id>/layout", methods=["GET"])
+@jwt_required()
+def get_image_layout(image_id):
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    image = Image.query.get_or_404(image_id)
+    if not check_project_access(image.project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    layout = json.loads(image.layout_json) if image.layout_json else None
+    return jsonify(_layout_payload(image, layout))
+
+
+@app.route("/api/images/<int:image_id>/photogrammetry", methods=["GET"])
+@jwt_required()
+def get_image_photogrammetry(image_id):
+    """Saved measuring segments, or segments on the automatically found leaf
+    edges when the image has not been measured yet."""
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    image = Image.query.get_or_404(image_id)
+    if not check_project_access(image.project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    import layout_analysis
+    saved = json.loads(image.photogrammetry_json) if image.photogrammetry_json else None
+    layout = json.loads(image.layout_json) if image.layout_json else None
+    if layout is None:
+        try:
+            layout = _run_layout_analysis(image)
+        except Exception:
+            logger.exception("Layout analysis (for page edges) failed for image %s", image_id)
+            with PILImage.open(image.original) as im:
+                layout = {"empty": True, "image": {"width": im.width, "height": im.height}}
+    project = Project.query.get(image.project_id)
+    return jsonify({
+        "image_id": image.id,
+        "image_width": layout["image"]["width"],
+        "image_height": layout["image"]["height"],
+        "suggested": layout_analysis.page_segments(layout),
+        "saved": saved,
+        "phys_width_mm": image.phys_width_mm,
+        "phys_height_mm": image.phys_height_mm,
+        "px_per_mm": image.px_per_mm,
+        "scale_source": image.scale_source,
+        "project_page_width_mm": project.page_width_mm if project else None,
+        "project_page_height_mm": project.page_height_mm if project else None,
+        "project_px_per_mm": project.px_per_mm if project else None,
+    })
+
+
+def _positive_or_none(v):
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 and math.isfinite(v) else None
+
+
+@app.route("/api/images/<int:image_id>/scale", methods=["PUT"])
+@jwt_required()
+def set_image_scale(image_id):
+    """Store an image's physical size / scale. Body:
+    {phys_width_mm, phys_height_mm, px_per_mm, scale_source,
+     segments (optional, photogrammetry state), apply_to_project (bool)}.
+    Sending all three numbers as null clears the calibration."""
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    image = Image.query.get_or_404(image_id)
+    if not check_project_access(image.project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    data = request.json or {}
+    image.phys_width_mm = _positive_or_none(data.get("phys_width_mm"))
+    image.phys_height_mm = _positive_or_none(data.get("phys_height_mm"))
+    image.px_per_mm = _positive_or_none(data.get("px_per_mm"))
+    src = data.get("scale_source")
+    image.scale_source = src if src in ("page", "ruler", "manual") else None
+    if "segments" in data:
+        image.photogrammetry_json = json.dumps(data["segments"]) if data["segments"] else None
+    project = Project.query.get(image.project_id)
+    if data.get("apply_to_project") and project:
+        project.page_width_mm = image.phys_width_mm
+        project.page_height_mm = image.phys_height_mm
+        project.px_per_mm = image.px_per_mm
+    db.session.commit()
+    logger.info("Scale of image %s set to %s px/mm (%s) by %s", image_id, image.px_per_mm,
+                image.scale_source, current_user.username)
+    return jsonify({
+        "image_id": image.id,
+        "phys_width_mm": image.phys_width_mm,
+        "phys_height_mm": image.phys_height_mm,
+        "px_per_mm": image.px_per_mm,
+        "scale_source": image.scale_source,
+        "project": {
+            "page_width_mm": project.page_width_mm if project else None,
+            "page_height_mm": project.page_height_mm if project else None,
+            "px_per_mm": project.px_per_mm if project else None,
+        },
+    })
+
+
+# --- Layout of a whole manuscript ------------------------------------------
+#
+# A LayoutJob analyses every page of a project (pages with a current analysis
+# are skipped unless forced) and then groups the pages into layout types
+# (layout_summary.group_pages). Jobs form one queue, worked through by a
+# single thread in order of id; a restart puts a running job back in the
+# queue. The table itself is never stored: it is computed from the pages'
+# analyses with their current scales on every read.
+
+_layout_worker_lock = threading.Lock()
+_layout_worker_running = False
+
+
+def _load_layout_summary(project):
+    if not project.layout_summary_json:
+        return None
+    try:
+        return json.loads(project.layout_summary_json)
+    except ValueError:
+        return None
+
+
+def _layout_pages(project_id, with_layout=True):
+    """[{"image_id", "name", "layout", "ppm", "analyzed_at"}] in page order
+    (upload order = the order of the manuscript)."""
+    q = Image.query.filter_by(project_id=project_id).order_by(Image.id.asc())
+    if with_layout:
+        q = q.options(db.undefer(Image.layout_json))
+    project = Project.query.get(project_id)
+    pages = []
+    for img in q.all():
+        layout = None
+        if with_layout and img.layout_json:
+            try:
+                layout = json.loads(img.layout_json)
+            except ValueError:
+                layout = None
+        pages.append({
+            "image_id": img.id,
+            "name": img.name,
+            "layout": layout,
+            "ppm": img.px_per_mm or (project.px_per_mm if project else None),
+            "analyzed_at": img.layout_analyzed_at,
+        })
+    return pages
+
+
+def _regroup_layouts(project):
+    """Group the project's analysed pages into layout types and store it."""
+    import layout_summary
+    pages = _layout_pages(project.id)
+    grouping = layout_summary.group_pages(pages)
+    grouping["assign"] = {str(k): v for k, v in grouping["assign"].items()}
+    grouping["created_at"] = _datetime.utcnow().isoformat()
+    project.layout_summary_json = json.dumps(grouping)
+    project.layout_summary_at = _datetime.utcnow()
+    db.session.commit()
+    return grouping
+
+
+def _layout_job_dict(job):
+    if job is None:
+        return None
+    return {
+        "id": job.id,
+        "project_id": job.project_id,
+        "status": job.status,
+        "force": bool(job.force),
+        "done": job.done or 0,
+        "total": job.total or 0,
+        "failed_pages": job.failed_pages or 0,
+        "error": job.error_message,
+        "created_at": job.created_at.isoformat() if job.created_at else None,
+        "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+    }
+
+
+def _layout_summary_payload(project):
+    """Everything the manuscript layout dialog shows."""
+    import layout_summary
+    import layout_analysis
+    grouping = _load_layout_summary(project)
+    pages = _layout_pages(project.id)
+    by_id = {p["image_id"]: p for p in pages if p["layout"]}
+    job = LayoutJob.query.filter_by(project_id=project.id).order_by(LayoutJob.id.desc()).first()
+    current = sum(1 for p in pages if p["layout"] and p["layout"].get("version") == layout_analysis.ALGORITHM_VERSION)
+    out = {
+        "project_id": project.id,
+        "manuscript": project.name,
+        "pages": len(pages),
+        "analyzed": sum(1 for p in pages if p["layout"]),
+        "current": current,
+        "job": _layout_job_dict(job),
+        "summary_at": project.layout_summary_at.isoformat() if project.layout_summary_at else None,
+        "rows": [],
+        "groups": [],
+        "stale": False,
+    }
+    if not grouping:
+        return out
+    rows, by_letter = layout_summary.summary_rows(grouping, by_id)
+    out["rows"] = rows
+    assign = grouping.get("assign", {})
+    groups = []
+    for g in grouping["groups"]:
+        rep = by_id.get(g["representative"])
+        groups.append({
+            "letter": g["letter"],
+            "image_ids": g["image_ids"],
+            "pages": [by_id[i]["name"] for i in g["image_ids"] if i in by_id],
+            "representative": g["representative"],
+            "representative_name": rep["name"] if rep else None,
+            "schematic": layout_analysis.schematic_geometry(rep["layout"]) if rep else None,
+            "filename": layout_summary.schematic_filename(project.name, g["letter"]),
+            "row": by_letter.get(g["letter"]),
+        })
+    out["groups"] = groups
+    out["assign"] = assign
+    out["skipped"] = [p["name"] for p in pages if p["image_id"] in set(grouping.get("skipped", []))]
+    # the grouping is out of date when a page was (re)analysed after it, or
+    # pages came or went
+    grouped = set(int(k) for k in assign) | set(grouping.get("skipped", []))
+    present = {p["image_id"] for p in pages if p["layout"]}
+    newer = any(p["analyzed_at"] and project.layout_summary_at and p["analyzed_at"] > project.layout_summary_at
+                for p in pages)
+    out["stale"] = newer or not present <= grouped or not {int(k) for k in assign} <= present
+    return out
+
+
+def _run_layout_job(job_id):
+    """Analyse the pages of one job's project, then group them."""
+    job = LayoutJob.query.get(job_id)
+    project = Project.query.get(job.project_id) if job else None
+    if job is None or project is None:
+        return
+    job.status = "running"
+    job.error_message = None
+    db.session.commit()
+    images = Image.query.filter_by(project_id=project.id).order_by(Image.id.asc()).all()
+    job.total = len(images)
+    db.session.commit()
+    failed = job.failed_pages or 0
+    start = job.done or 0
+    for n in range(start, len(images)):
+        db.session.refresh(job)
+        if job.status == "cancelled":
+            return
+        img = images[n]
+        try:
+            if (job.force or not _layout_is_current(img)) and os.path.exists(img.original):
+                _run_layout_analysis(img, commit=False)
+        except Exception as e:
+            db.session.rollback()
+            failed += 1
+            logger.warning("Layout analysis of image %s failed: %s", img.id, e)
+        job = LayoutJob.query.get(job_id)
+        job.done = n + 1
+        job.failed_pages = failed
+        db.session.commit()
+    _regroup_layouts(project)
+    job = LayoutJob.query.get(job_id)
+    job.status = "completed"
+    db.session.commit()
+
+
+def _layout_worker():
+    global _layout_worker_running
+    with app.app_context():
+        try:
+            while True:
+                job = (LayoutJob.query.filter(LayoutJob.status == "pending")
+                       .order_by(LayoutJob.id.asc()).first())
+                if job is None:
+                    break
+                try:
+                    _run_layout_job(job.id)
+                except Exception as e:
+                    logger.exception("Layout job %s failed", job.id)
+                    db.session.rollback()
+                    j = LayoutJob.query.get(job.id)
+                    if j is not None:
+                        j.status = "failed"
+                        j.error_message = str(e)
+                        db.session.commit()
+        finally:
+            with _layout_worker_lock:
+                _layout_worker_running = False
+            db.session.remove()
+
+
+def _start_layout_worker():
+    """Start the queue's worker unless it is already running."""
+    global _layout_worker_running
+    with app.app_context():
+        if not LayoutJob.query.filter(LayoutJob.status == "pending").first():
+            return
+    with _layout_worker_lock:
+        if _layout_worker_running:
+            return
+        _layout_worker_running = True
+    Thread(target=_layout_worker, daemon=True).start()
+
+
+def _enqueue_layout_jobs(project_ids, owner_id, force):
+    queued, already = [], []
+    for pid in project_ids:
+        active = LayoutJob.query.filter(LayoutJob.project_id == pid,
+                                        LayoutJob.status.in_(("pending", "running"))).first()
+        if active:
+            already.append(pid)
+            continue
+        db.session.add(LayoutJob(project_id=pid, owner_id=owner_id, force=bool(force), status="pending"))
+        queued.append(pid)
+    db.session.commit()
+    _start_layout_worker()
+    return queued, already
+
+
+@app.route("/api/projects/<int:project_id>/layout-analysis", methods=["POST"])
+@jwt_required()
+def start_project_layout_analysis(project_id):
+    """Queue the layout analysis of a whole manuscript. Body: {force}
+    (re-analyse pages that already have a current analysis)."""
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    if not check_project_access(project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    body = request.get_json(silent=True) or {}
+    _enqueue_layout_jobs([project_id], current_user.id, _as_bool(body.get("force"), False))
+    return jsonify(_layout_summary_payload(Project.query.get_or_404(project_id)))
+
+
+@app.route("/api/projects/<int:project_id>/layout-analysis", methods=["DELETE"])
+@jwt_required()
+def cancel_project_layout_analysis(project_id):
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    if not check_project_access(project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    for job in LayoutJob.query.filter(LayoutJob.project_id == project_id,
+                                      LayoutJob.status.in_(("pending", "running"))).all():
+        job.status = "cancelled"
+    db.session.commit()
+    return jsonify(_layout_summary_payload(Project.query.get_or_404(project_id)))
+
+
+@app.route("/api/layout-analysis/queue", methods=["POST"])
+@jwt_required()
+def queue_layout_analysis():
+    """Queue several manuscripts. Body: {project_ids, force}."""
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    body = request.get_json(silent=True) or {}
+    ids = body.get("project_ids") or []
+    if not isinstance(ids, list) or not ids:
+        return jsonify({"error": "project_ids is required"}), 400
+    allowed = [int(i) for i in ids if check_project_access(int(i), current_user)]
+    if not allowed:
+        return jsonify({"error": "No accessible projects"}), 403
+    queued, already = _enqueue_layout_jobs(allowed, current_user.id, _as_bool(body.get("force"), False))
+    return jsonify({"queued": queued, "already_queued": already, "jobs": _layout_queue_list(current_user)})
+
+
+def _layout_queue_list(user):
+    jobs = (LayoutJob.query.filter(LayoutJob.status.in_(("pending", "running")))
+            .order_by(LayoutJob.id.asc()).all())
+    recent = (LayoutJob.query.filter(LayoutJob.owner_id == user.id,
+                                     LayoutJob.status.in_(("completed", "failed", "cancelled")))
+              .order_by(LayoutJob.id.desc()).limit(20).all())
+    names = {p.id: p.name for p in Project.query.filter(
+        Project.id.in_({j.project_id for j in jobs + recent})).all()} if (jobs or recent) else {}
+    out = []
+    for j in jobs + recent:
+        if not check_project_access(j.project_id, user):
+            continue
+        d = _layout_job_dict(j)
+        d["project_name"] = names.get(j.project_id)
+        out.append(d)
+    return out
+
+
+@app.route("/api/layout-analysis/queue", methods=["GET"])
+@jwt_required()
+def get_layout_analysis_queue():
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    return jsonify({"jobs": _layout_queue_list(current_user)})
+
+
+@app.route("/api/projects/<int:project_id>/layout-summary", methods=["GET"])
+@jwt_required()
+def get_project_layout_summary(project_id):
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    if not check_project_access(project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    return jsonify(_layout_summary_payload(Project.query.get_or_404(project_id)))
+
+
+@app.route("/api/projects/<int:project_id>/layout-summary/regroup", methods=["POST"])
+@jwt_required()
+def regroup_project_layouts(project_id):
+    """Group the pages again from the analyses already stored (no analysis)."""
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    if not check_project_access(project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    project = Project.query.get_or_404(project_id)
+    _regroup_layouts(project)
+    return jsonify(_layout_summary_payload(project))
+
+
+def _png_response(data, filename):
+    resp = make_response(data)
+    resp.headers["Content-Type"] = "image/png"
+    resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return resp
+
+
+@app.route("/api/projects/<int:project_id>/layout-summary/schematic/<letter>.png", methods=["GET"])
+@jwt_required()
+def get_layout_group_schematic(project_id, letter):
+    import layout_analysis
+    import layout_summary
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    if not check_project_access(project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    project = Project.query.get_or_404(project_id)
+    grouping = _load_layout_summary(project) or {}
+    g = next((g for g in grouping.get("groups", []) if g["letter"] == letter), None)
+    if g is None:
+        return jsonify({"error": "No such layout"}), 404
+    img = Image.query.options(db.undefer(Image.layout_json)).get(g["representative"])
+    png = layout_analysis.render_schematic_png(json.loads(img.layout_json)) if img and img.layout_json else None
+    if not png:
+        return jsonify({"error": "No layout to draw"}), 404
+    return _png_response(png, layout_summary.schematic_filename(project.name, letter))
+
+
+@app.route("/api/images/<int:image_id>/layout/schematic.png", methods=["GET"])
+@jwt_required()
+def get_image_layout_schematic(image_id):
+    import layout_analysis
+    import layout_summary
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    image = Image.query.options(db.undefer(Image.layout_json)).get_or_404(image_id)
+    if not check_project_access(image.project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    png = layout_analysis.render_schematic_png(json.loads(image.layout_json)) if image.layout_json else None
+    if not png:
+        return jsonify({"error": "No layout to draw"}), 404
+    project = Project.query.get(image.project_id)
+    letter = ((_load_layout_summary(project) or {}).get("assign", {}).get(str(image.id))) or "A"
+    return _png_response(png, layout_summary.schematic_filename(project.name if project else "manuscript", letter))
+
+
+@app.route("/api/projects/<int:project_id>/layout-summary/export.zip", methods=["GET"])
+@jwt_required()
+def export_project_layout_summary(project_id):
+    """The summary table (CSV) and one diagram per layout type, zipped."""
+    import layout_analysis
+    import layout_summary
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    if not check_project_access(project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    project = Project.query.get_or_404(project_id)
+    grouping = _load_layout_summary(project)
+    if not grouping:
+        return jsonify({"error": "The manuscript has not been analysed yet"}), 404
+    pages = _layout_pages(project.id)
+    by_id = {p["image_id"]: p for p in pages if p["layout"]}
+    rows, _ = layout_summary.summary_rows(grouping, by_id)
+    pngs = {}
+    for g in grouping["groups"]:
+        rep = by_id.get(g["representative"])
+        if rep:
+            pngs[g["letter"]] = layout_analysis.render_schematic_png(rep["layout"])
+    data = layout_summary.build_zip(project.name, rows, pngs)
+    resp = make_response(data)
+    resp.headers["Content-Type"] = "application/zip"
+    resp.headers["Content-Disposition"] = f'attachment; filename="Layout_{layout_summary.safe_name(project.name)}.zip"'
+    return resp
+
 
 @app.route("/api/projects/<int:project_id>/clear-transcriptions", methods=["POST"])
 @jwt_required()
@@ -4536,6 +5168,7 @@ def auto_resume_interrupted_jobs():
 
 
 auto_resume_interrupted_jobs()
+_start_layout_worker()
 
 
 def open_browser():

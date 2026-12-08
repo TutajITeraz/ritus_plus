@@ -38,6 +38,18 @@ class Project(db.Model):
     # (eCatalogus), 'usuarium' or 'cantus' (Cantus Index). Rows carry no marker
     # of their own, so the editor and the bulk converter read it from here.
     table_structure = db.Column(db.String(20), nullable=False, default='content', server_default='content')
+    # Physical size of the manuscript's leaves (mm) and the usual image scale
+    # (px per mm), set from the photogrammetry dialog or typed in. Images
+    # without their own calibration fall back to px_per_mm from here.
+    page_width_mm = db.Column(db.Float)
+    page_height_mm = db.Column(db.Float)
+    px_per_mm = db.Column(db.Float)
+    # Layout of the whole manuscript (layout_summary.group_pages, JSON): which
+    # page belongs to which layout type (A, B, ...). Only ids - the table is
+    # computed from the pages' own analyses on every read, with their current
+    # scales, so a later photogrammetry shows up without re-analysing.
+    layout_summary_json = db.deferred(db.Column(db.Text))
+    layout_summary_at = db.Column(db.DateTime)
     contents = db.relationship('Content', backref='project', cascade='all, delete-orphan')
     batch_processes = db.relationship('BatchProcessing', backref='project', cascade='all, delete-orphan')
     images = db.relationship('Image', backref='project', cascade='all, delete-orphan')
@@ -74,6 +86,19 @@ class Image(db.Model):
     # Which model produced auto_transcribed_text, and when.
     model_name = db.Column(db.String(100))
     auto_transcribed_at = db.Column(db.DateTime)
+    # Physical size of this leaf (mm) and this image's scale (px per mm),
+    # from photogrammetry or typed in; scale_source says how it was obtained
+    # ('page' = leaf dimensions, 'ruler' = a ruler in the photo, 'manual').
+    phys_width_mm = db.Column(db.Float)
+    phys_height_mm = db.Column(db.Float)
+    px_per_mm = db.Column(db.Float)
+    scale_source = db.Column(db.String(10))
+    # The measuring segments of the photogrammetry dialog (JSON), so the
+    # dialog reopens where the user left it.
+    photogrammetry_json = db.deferred(db.Column(db.Text))
+    # Last layout analysis (layout_analysis.analyze_layout, JSON, pixels).
+    layout_json = db.deferred(db.Column(db.Text))
+    layout_analyzed_at = db.Column(db.DateTime)
 
 class Content(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -147,6 +172,24 @@ class BatchTranscribeJob(db.Model):
     error_message = db.Column(db.Text)
     created_at = db.Column(db.DateTime, default=db.func.now())
     updated_at = db.Column(db.DateTime, default=db.func.now(), onupdate=db.func.now())
+
+class LayoutJob(db.Model):
+    """Layout analysis of a whole manuscript, queued: every page is analysed
+    (pages with a current analysis are skipped unless `force`), then the
+    pages are grouped into layout types. One worker runs the queue in order
+    of id; a restart puts running jobs back in the queue."""
+    id = db.Column(db.Integer, primary_key=True)
+    project_id = db.Column(db.Integer, db.ForeignKey('project.id', ondelete='CASCADE'), nullable=False, index=True)
+    owner_id = db.Column(db.Integer, nullable=False)
+    status = db.Column(db.String(20), nullable=False, default='pending')  # pending/running/completed/failed/cancelled
+    force = db.Column(db.Boolean, nullable=False, default=False)
+    done = db.Column(db.Integer, default=0)
+    total = db.Column(db.Integer, default=0)
+    failed_pages = db.Column(db.Integer, default=0)
+    error_message = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
 
 class ClaudeKey(db.Model):
     """A user's Anthropic API key (at most one per user), encrypted at rest.

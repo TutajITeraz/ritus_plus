@@ -44,6 +44,8 @@ import {
   exportProjectTables,
   applyTextActions,
   startBulkAiAutofix,
+  queueLayoutAnalysis,
+  fetchLayoutQueue,
   getBulkAiAutofixStatus,
   cancelBulkAiAutofix,
 } from "../apiUtils";
@@ -492,6 +494,10 @@ const ProjectList = () => {
   const [convertTarget, setConvertTarget] = useState("content");
   const [convertProgress, setConvertProgress] = useState(null); // { done, total } while running
   const [aiJob, setAiJob] = useState(null);
+  // Layout analysis queue (whole manuscripts, no AI)
+  const [layoutJobs, setLayoutJobs] = useState([]);
+  const [layoutForce, setLayoutForce] = useState(false);
+  const [isQueueingLayout, setIsQueueingLayout] = useState(false);
   const pollingRef = useRef(null);
   const transcribePollingRef = useRef(null);
   const navigate = useNavigate();
@@ -1092,6 +1098,43 @@ const ProjectList = () => {
     return () => clearTimeout(timer);
   }, [textActionsOpen, aiJob?.running]);
 
+  // Follow the layout queue while the Advanced dialog is open.
+  const layoutActive = layoutJobs.some((j) => j.status === "pending" || j.status === "running");
+  useEffect(() => {
+    if (!textActionsOpen) return;
+    let timer;
+    const tick = async () => {
+      try {
+        const q = await fetchLayoutQueue();
+        setLayoutJobs(q.jobs || []);
+        if ((q.jobs || []).some((j) => j.status === "pending" || j.status === "running")) timer = setTimeout(tick, 3000);
+      } catch { /* stop polling on error */ }
+    };
+    tick();
+    return () => clearTimeout(timer);
+  }, [textActionsOpen, layoutActive]);
+
+  const handleQueueLayout = async () => {
+    if (selectedIds.length === 0) return;
+    setIsQueueingLayout(true);
+    try {
+      const res = await queueLayoutAnalysis(selectedIds, layoutForce);
+      setLayoutJobs(res.jobs || []);
+      toaster.create({
+        title: "Layout analysis queued",
+        description:
+          `${res.queued.length} manuscript(s) queued` +
+          (res.already_queued.length ? `, ${res.already_queued.length} already in the queue` : "") + ".",
+        type: "success",
+        duration: 4000,
+      });
+    } catch (e) {
+      toaster.create({ title: "Error", description: e.message, type: "error", duration: 5000 });
+    } finally {
+      setIsQueueingLayout(false);
+    }
+  };
+
   const handleStartAiAutofix = async () => {
     const what = selectedIds.length > 0 ? `${selectedIds.length} selected project(s)` : "ALL your projects";
     if (
@@ -1152,7 +1195,7 @@ const ProjectList = () => {
       <Flex justify="space-between" align="center" mb={4}>
         <Image src="/logo.svg" alt="Ritus Logo" height="40px" />
         <HStack>
-          <Text fontSize="sm" color="gray.500">v.1.21</Text>
+          <Text fontSize="sm" color="gray.500">v.1.22</Text>
           {currentUser && (
             <>
               <Text fontSize="sm">Welcome, {currentUser.username}</Text>
@@ -1738,6 +1781,40 @@ const ProjectList = () => {
                           Send {selectedIds.length > 0 ? `selected (${selectedIds.length})` : "all projects"} to AI autofix
                         </Button>
                       </>
+                    )}
+                  </Stack>
+                  <Stack spacing={2}>
+                    <Text fontWeight="bold">Layout analysis</Text>
+                    <Text fontSize="sm" color="gray.600">
+                      Analyses every page of the selected manuscripts (no AI; pages already analysed, e.g. by a
+                      transcription, are reused), groups the pages into layout types and prepares the summary
+                      table. Manuscripts are worked through one after another; open a manuscript and use
+                      &quot;Manuscript layout&quot; to see the result and download it (CSV + diagrams).
+                    </Text>
+                    <Checkbox.Root checked={layoutForce} onCheckedChange={(e) => setLayoutForce(!!e.checked)}>
+                      <Checkbox.HiddenInput />
+                      <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+                      <Checkbox.Label>Re-analyse pages that already have an analysis</Checkbox.Label>
+                    </Checkbox.Root>
+                    <Button
+                      alignSelf="flex-start"
+                      colorPalette="blue"
+                      loading={isQueueingLayout}
+                      disabled={selectedIds.length === 0}
+                      onClick={handleQueueLayout}
+                    >
+                      Queue layout analysis {selectedIds.length > 0 ? `of selected (${selectedIds.length})` : ""}
+                    </Button>
+                    {layoutJobs.length > 0 && (
+                      <Stack gap={0} fontSize="sm">
+                        {layoutJobs.slice(0, 12).map((j) => (
+                          <Text key={j.id} color={j.status === "failed" ? "red.600" : j.status === "running" ? "blue.600" : "gray.600"}>
+                            {j.project_name || `#${j.project_id}`}: {j.status === "pending" ? "queued" : j.status}
+                            {j.status === "running" ? ` – page ${j.done}/${j.total || "?"}` : ""}
+                            {j.error ? ` (${j.error})` : ""}
+                          </Text>
+                        ))}
+                      </Stack>
                     )}
                   </Stack>
                   <Stack spacing={2}>

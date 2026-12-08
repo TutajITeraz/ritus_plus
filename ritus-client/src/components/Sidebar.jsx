@@ -21,7 +21,7 @@ import {
   Checkbox,
 } from "@chakra-ui/react";
 import { RiFileEditFill } from "react-icons/ri";
-import { LuUpload, LuFolder } from "react-icons/lu";
+import { LuUpload, LuFolder, LuLayoutTemplate, LuRuler, LuLayoutGrid } from "react-icons/lu";
 import { GiFeather } from "react-icons/gi";
 import { FaRegTrashAlt, FaDownload, FaStop } from "react-icons/fa";
 import { TiArrowBack } from "react-icons/ti";
@@ -61,6 +61,10 @@ import {
   sensitivityToColumnGapRatio,
 } from "../utils/columnSensitivity";
 import TranscriptionEditor from "./TranscriptionEditor";
+import LayoutAnalysisDialog from "./LayoutAnalysisDialog";
+import ManuscriptLayoutDialog from "./ManuscriptLayoutDialog";
+import PhotogrammetryDialog from "./PhotogrammetryDialog";
+import { fmtScale } from "../utils/layoutFormat";
 import AIAutoFixModal from "./AIAutoFixModal";
 import ClaudeModelNote from "./ClaudeModelNote";
 import DeviceStatusBadge from "./DeviceStatusBadge";
@@ -107,6 +111,11 @@ const Sidebar = ({
     selectedImage?.transcribed_text || ""
   );
   const [isAIAutoFixOpen, setIsAIAutoFixOpen] = useState(false);
+  // Layout analysis / photogrammetry dialogs (both work on the selected image)
+  const [layoutOpen, setLayoutOpen] = useState(false);
+  const [photoOpen, setPhotoOpen] = useState(false);
+  const [layoutRefresh, setLayoutRefresh] = useState(0);
+  const [manuscriptLayoutOpen, setManuscriptLayoutOpen] = useState(false);
   // Background transcription job
   const [transcribeJob, setTranscribeJob] = useState(null);
   const [transcribeDialogOpen, setTranscribeDialogOpen] = useState(false);
@@ -515,6 +524,21 @@ const Sidebar = ({
     }
   };
 
+  // A new scale changes the selected image and, usually, the manuscript's
+  // defaults: refresh both, and the open layout dialog's mm values.
+  const handleScaleSaved = (res) => {
+    if (!res) return;
+    setImages((imgs) =>
+      imgs.map((img) =>
+        img.id === res.image_id
+          ? { ...img, phys_width_mm: res.phys_width_mm, phys_height_mm: res.phys_height_mm, px_per_mm: res.px_per_mm, scale_source: res.scale_source }
+          : img
+      )
+    );
+    if (project?.id) fetchProject(project.id).then((p) => p && setProject(p)).catch(() => {});
+    setLayoutRefresh((n) => n + 1);
+  };
+
   const handleTranscribeClose = () => {
     fetchImages(projectId).then((updatedImages) => {
       setImages(updatedImages);
@@ -694,6 +718,32 @@ const Sidebar = ({
                         </Text>
                       </Flex>
                     )}
+                    <Flex align="center" gap={2}>
+                      <Text fontWeight="bold" minW="80px">Leaf:</Text>
+                      <Text fontSize="sm" color={project.page_width_mm ? "black" : "gray.500"} flex="1">
+                        {project.page_width_mm && project.page_height_mm
+                          ? `${Math.round(project.page_height_mm)} × ${Math.round(project.page_width_mm)} mm (h × w)`
+                          : "not measured"}
+                      </Text>
+                    </Flex>
+                    <Flex align="center" gap={2}>
+                      <Text fontWeight="bold" minW="80px">Scale:</Text>
+                      <Text fontSize="sm" color={project.px_per_mm ? "black" : "gray.500"} flex="1">
+                        {project.px_per_mm ? fmtScale(project.px_per_mm) : "–"}
+                        {selectedImage?.px_per_mm && project.px_per_mm && Math.abs(selectedImage.px_per_mm - project.px_per_mm) > 0.005 && (
+                          <Text as="span" color="gray.500"> · this page {fmtScale(selectedImage.px_per_mm)}</Text>
+                        )}
+                      </Text>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={!selectedImage}
+                        onClick={() => setPhotoOpen(true)}
+                        title="Measure the leaf and the image scale on the selected page"
+                      >
+                        <LuRuler /> Photogrammetry
+                      </Button>
+                    </Flex>
                     <Flex align="center">
                       <ProjectRedLevel
                         project={project}
@@ -714,22 +764,45 @@ const Sidebar = ({
                       <Text fontSize="xs" color="gray.500">Shared with you</Text>
                     )}
                   </Stack>
-                  <FileUpload.Root maxFiles={10}>
-                    <FileUpload.HiddenInput
-                      onChange={handleUpload}
-                      disabled={isUploading || !projectId}
-                    />
-                    <FileUpload.Trigger asChild>
-                      <Button
-                        size="sm"
-                        variant="subtle"
-                        isLoading={isUploading}
-                        disabled={!projectId}
-                      >
-                        <LuUpload /> Upload New Images
-                      </Button>
-                    </FileUpload.Trigger>
-                  </FileUpload.Root>
+                  <HStack gap={2} align="stretch">
+                    <FileUpload.Root maxFiles={10} flex="1" width="auto">
+                      <FileUpload.HiddenInput
+                        onChange={handleUpload}
+                        disabled={isUploading || !projectId}
+                      />
+                      <FileUpload.Trigger asChild>
+                        <Button
+                          size="sm"
+                          variant="subtle"
+                          width="100%"
+                          isLoading={isUploading}
+                          disabled={!projectId}
+                        >
+                          <LuUpload /> Upload New Images
+                        </Button>
+                      </FileUpload.Trigger>
+                    </FileUpload.Root>
+                    <Button
+                      size="sm"
+                      variant="subtle"
+                      flex="1"
+                      disabled={!selectedImage}
+                      onClick={() => setLayoutOpen(true)}
+                      title="Segment the selected page: columns, lines, ruling, written space, margins"
+                    >
+                      <LuLayoutTemplate /> Analyze layout
+                    </Button>
+                  </HStack>
+                  <Button
+                    size="sm"
+                    variant="subtle"
+                    width="100%"
+                    disabled={!projectId}
+                    onClick={() => setManuscriptLayoutOpen(true)}
+                    title="Analyse every page, group the pages into layout types (A, B, ...) and get the summary table (CSV + diagrams)"
+                  >
+                    <LuLayoutGrid /> Manuscript layout (all pages)
+                  </Button>
                   {isUploading && (
                     <Box width="100%">
                       <ProgressBar 
@@ -1215,6 +1288,32 @@ const Sidebar = ({
           </Dialog.Positioner>
         </Portal>
       </Dialog.Root>
+      <LayoutAnalysisDialog
+        open={layoutOpen}
+        onClose={() => setLayoutOpen(false)}
+        image={selectedImage}
+        refreshKey={layoutRefresh}
+        onOpenPhotogrammetry={() => setPhotoOpen(true)}
+        onScaleSaved={handleScaleSaved}
+      />
+      <ManuscriptLayoutDialog
+        open={manuscriptLayoutOpen}
+        onClose={() => setManuscriptLayoutOpen(false)}
+        project={project ? { id: project.id ?? Number(projectId), name: project.name } : null}
+        onOpenPage={(imageId) => {
+          const img = images.find((i) => i.id === imageId);
+          if (!img) return;
+          setMainImage(img.original);
+          setManuscriptLayoutOpen(false);
+          setLayoutOpen(true);
+        }}
+      />
+      <PhotogrammetryDialog
+        open={photoOpen}
+        onClose={() => setPhotoOpen(false)}
+        image={selectedImage}
+        onSaved={handleScaleSaved}
+      />
       {isIiifDownloaderOpen && (
         <IiifDownloader
           iiifUrl={project.iiif_url}
