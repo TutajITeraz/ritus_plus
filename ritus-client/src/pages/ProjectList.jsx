@@ -60,8 +60,10 @@ import {
   DEFAULT_RED_SENSITIVITY,
   sensitivityToThreshold,
 } from "../utils/redSensitivity";
-import { modelLabel, isClaudeModel } from "../utils/modelLabels";
-import { useModelCollection } from "../utils/claudeAvailability";
+import { modelLabel, isClaudeModel, DEFAULT_MODEL, AUTO_MODEL } from "../utils/modelLabels";
+import ModelSelect from "../components/ModelSelect";
+import ModelEvaluationDialog from "../components/ModelEvaluationDialog";
+import { bestModel, formatQuality, useBestModelDefault } from "../utils/modelQuality";
 import ClaudeModelNote from "../components/ClaudeModelNote";
 import { useJobPacing, formatDuration } from "../utils/useJobPacing";
 import { STRUCTURE_LABELS } from "../utils/tableStructures";
@@ -160,33 +162,15 @@ const IiifProjectStatus = ({ project, jobStatus, onDownload, onCancel }) => {
   );
 };
 
-// ---------------------------------------------------------------------------
-// Models list (mirrors Transcribe.jsx)
-// ---------------------------------------------------------------------------
-const transcribeModelItems = [
-  { label: "Tridis Medieval EarlyModern", value: "Tridis_Medieval_EarlyModern.mlmodel" },
-  { label: "Cremma Generic 1.0.1", value: "cremma-generic-1.0.1.mlmodel" },
-  { label: "ManuMcFondue", value: "ManuMcFondue.mlmodel" },
-  { label: "Catmus Medieval", value: "catmus-medieval.mlmodel" },
-  { label: "CATMUS Print Model", value: "catmus-print-fondue-large.mlmodel" },
-  { label: "McCATMuS (16th-21st c. Polyglot)", value: "McCATMuS_nfd_nofix_V1.mlmodel" },
-  { label: "LECTAUREP (French Admin)", value: "lectaurep_base.mlmodel" },
-  { label: "Lucien Peraire (French Handwriting)", value: "peraire2_ft_MMCFR.mlmodel" },
-  { label: "German Handwriting", value: "german_handwriting.mlmodel" },
-  { label: "Modern English Print", value: "en_best.mlmodel" },
-  { label: "TrOCR Manicule (Latin Medieval HTR)", value: "TrOCR_Manicule_2026_Latin_Medieval" },
-  { label: "Claude Sonnet 5.5 (API)", value: "claude-sonnet-5-5" },
-  { label: "Claude Opus 5.5 (API)", value: "claude-opus-5-5" },
-];
 
 // ---------------------------------------------------------------------------
 // Per-project transcription status widget
 // ---------------------------------------------------------------------------
 const TranscribeProjectStatus = ({ project, jobStatus, onStart, onCancel }) => {
   const [open, setOpen] = useState(false);
-  const [model, setModel] = useState("TrOCR_Manicule_2026_Latin_Medieval");
+  const [model, setModel] = useState(DEFAULT_MODEL);
   const isClaude = isClaudeModel(model);
-  const transcribeModels = useModelCollection(transcribeModelItems);
+  const markModelTouched = useBestModelDefault(project.model_quality, setModel);
   const [mode, setMode] = useState("skip");
   const [ignoreEdges, setIgnoreEdges] = useState(true);
   const [addPageBreak, setAddPageBreak] = useState(true);
@@ -213,8 +197,15 @@ const TranscribeProjectStatus = ({ project, jobStatus, onStart, onCancel }) => {
     return (
       <Stack spacing={1}>
         <Text fontSize="sm" color="purple.600">
-          {status === "pending" ? "Starting transcription…" : "Transcribing in background…"}
+          {status === "pending"
+            ? "Starting transcription…"
+            : jobStatus?.model_name === AUTO_MODEL
+            ? "Choosing the best model…"
+            : "Transcribing in background…"}
         </Text>
+        {status === "running" && jobStatus?.model_name && jobStatus.model_name !== AUTO_MODEL && (
+          <Text fontSize="xs" color="gray.600">Model: {modelLabel(jobStatus.model_name)}</Text>
+        )}
         {status === "running" && <DeviceStatusBadge />}
         <Progress.Root value={status === "pending" ? null : pct} maxW="260px">
           <HStack gap="3">
@@ -257,26 +248,11 @@ const TranscribeProjectStatus = ({ project, jobStatus, onStart, onCancel }) => {
               <Stack spacing={4}>
                 <Stack spacing={2}>
                   <Text fontWeight="bold">Model</Text>
-                  <Select.Root
-                    collection={transcribeModels}
-                    value={[model]}
-                    onValueChange={(d) => setModel(d.value[0])}
-                  >
-                    <Select.HiddenSelect />
-                    <Select.Control>
-                      <Select.Trigger><Select.ValueText /></Select.Trigger>
-                      <Select.IndicatorGroup><Select.Indicator /></Select.IndicatorGroup>
-                    </Select.Control>
-                    <Select.Positioner>
-                      <Select.Content>
-                        {transcribeModels.items.map((item) => (
-                          <Select.Item item={item} key={item.value}>
-                            {item.label}<Select.ItemIndicator />
-                          </Select.Item>
-                        ))}
-                      </Select.Content>
-                    </Select.Positioner>
-                  </Select.Root>
+                  <ModelSelect
+                    value={model}
+                    onChange={(m) => { markModelTouched(); setModel(m); }}
+                    quality={project.model_quality}
+                  />
                 </Stack>
                 <Stack spacing={2}>
                   <Text fontWeight="bold">Mode</Text>
@@ -464,6 +440,35 @@ const TranscribeProjectStatus = ({ project, jobStatus, onStart, onCancel }) => {
   );
 };
 
+// One line per project: the best model from the automatic model selection
+// (click for details), or the progress of a comparison that is running.
+const ModelQualityLine = ({ project, onOpen }) => {
+  const job = project.model_eval_job;
+  if (job) {
+    return (
+      <HStack gap={2}>
+        <Spinner size="xs" color="purple.500" />
+        <Text fontSize="xs" color="purple.600" cursor="pointer" onClick={onOpen}>
+          {job.status === "pending" ? "Model comparison queued" : job.phase || "Comparing models"}
+          {job.total ? ` (${job.done}/${job.total})` : ""}
+        </Text>
+      </HStack>
+    );
+  }
+  const best = bestModel(project.model_quality);
+  if (!best) return null;
+  return (
+    <HStack gap={1}>
+      <Text fontWeight="bold" fontSize="xs">Best model:</Text>
+      <Text fontSize="xs" color="gray.600" cursor="pointer" textDecoration="underline dotted" onClick={onOpen}
+        title="Similarity to the reference transcription of the sample page - click for all models">
+        {modelLabel(best.model)}{" "}
+        <Text as="span" color="gray.500">{formatQuality(best.quality)}</Text>
+      </Text>
+    </HStack>
+  );
+};
+
 const ProjectList = () => {
   const [projectData, setProjectData] = useState({ owned: [], shared: [] });
   const [isLoadingProjects, setIsLoadingProjects] = useState(true);
@@ -500,6 +505,8 @@ const ProjectList = () => {
   const [isQueueingLayout, setIsQueueingLayout] = useState(false);
   const pollingRef = useRef(null);
   const transcribePollingRef = useRef(null);
+  // Automatic model selection dialog: the projects it works on (null = closed)
+  const [modelEvalProjects, setModelEvalProjects] = useState(null);
   const navigate = useNavigate();
   const { currentUser, logout } = useAuth();
 
@@ -646,6 +653,26 @@ const ProjectList = () => {
       transcribePollingRef.current = null;
     };
   }, [transcribeJobStatuses]);
+
+  // While model comparisons run, re-read the (fast, count-free) project list
+  // every 5s and take over only the comparison fields, so the counts loaded
+  // by refreshProjects stay.
+  const evalRunning = [...projectData.owned, ...projectData.shared].some((p) => p.model_eval_job);
+  useEffect(() => {
+    if (!evalRunning) return undefined;
+    const t = setInterval(async () => {
+      try {
+        const data = await fetchProjects(false);
+        const byId = {};
+        [...(data.owned || []), ...(data.shared || [])].forEach((p) => { byId[p.id] = p; });
+        const merge = (list) => list.map((p) => byId[p.id]
+          ? { ...p, model_quality: byId[p.id].model_quality, model_eval: byId[p.id].model_eval, model_eval_job: byId[p.id].model_eval_job }
+          : p);
+        setProjectData((prev) => ({ owned: merge(prev.owned), shared: merge(prev.shared) }));
+      } catch { /* try again next tick */ }
+    }, 5000);
+    return () => clearInterval(t);
+  }, [evalRunning]);
 
   const handleStartTranscribe = async (projectId, model, mode, ignoreEdges, rangeFrom, rangeTo, addPageBreak, redThreshold = sensitivityToThreshold(DEFAULT_RED_SENSITIVITY), autofixErrors = true, aiCorrect = false, redAuto = false) => {
     const parsedRangeFrom = Number(rangeFrom);
@@ -1195,7 +1222,7 @@ const ProjectList = () => {
       <Flex justify="space-between" align="center" mb={4}>
         <Image src="/logo.svg" alt="Ritus Logo" height="40px" />
         <HStack>
-          <Text fontSize="sm" color="gray.500">v.1.22</Text>
+          <Text fontSize="sm" color="gray.500">v.1.23</Text>
           {currentUser && (
             <>
               <Text fontSize="sm">Welcome, {currentUser.username}</Text>
@@ -1318,12 +1345,30 @@ const ProjectList = () => {
         <Button variant="outline" size="sm" onClick={handleDownloadAll}>
           <FaDownload /> {selectedIds.length > 0 ? `Download Selected (${selectedIds.length})` : "Download All"}
         </Button>
+        {modelEvalProjects && (
+          <ModelEvaluationDialog
+            open
+            onClose={() => setModelEvalProjects(null)}
+            projects={modelEvalProjects}
+            onChanged={refreshProjects}
+          />
+        )}
         <TranscribeAllDialog
           projects={selectedIds.length > 0 ? selectedProjects : projectData.owned}
           onJobsStarted={handleTranscribeAllJobsStarted}
           triggerLabel={selectedIds.length > 0 ? `Transcribe Selected (${selectedIds.length})` : "Transcribe All"}
           dialogTitle={selectedIds.length > 0 ? "Transcribe Selected Projects" : "Transcribe All Projects"}
         />
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => setModelEvalProjects(
+            (selectedIds.length > 0 ? selectedProjects : projectData.owned).filter((p) => p.image_count > 0)
+          )}
+          title="Rate every model's quality on each manuscript (sample page vs. a Claude reference) so the best model is chosen by default"
+        >
+          {selectedIds.length > 0 ? `Auto model selection (${selectedIds.length})` : "Auto model selection"}
+        </Button>
         {selectedIds.length > 0 && (
           <Button
             variant="outline"
@@ -1504,6 +1549,7 @@ const ProjectList = () => {
                         </Text>
                       </HStack>
                     )}
+                    <ModelQualityLine project={project} onOpen={() => setModelEvalProjects([project])} />
                     <ProjectRedLevel project={project} onChanged={refreshProjects} />
                   </Stack>
                   <HStack alignItems="flex-start">

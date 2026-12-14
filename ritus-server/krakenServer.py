@@ -9,6 +9,7 @@ import json
 import math
 import re
 import random
+import time
 from dataclasses import replace
 import cv2
 import torch
@@ -28,12 +29,14 @@ from flask_caching import Cache
 from config import SERVER_URL, ADMIN_USERNAME, ADMIN_PASSWORD, SECRET_KEY
 
 # Importy lokalne
-from models import db, User, Project, ProjectSharing, Image, Content, BatchProcessing, BulkAiJob, IiifDownloadJob, BatchTranscribeJob, ClaudeKey, ClaudeKeyShare, ClaudeUsage, LayoutJob
+from models import db, User, Project, ProjectSharing, Image, Content, BatchProcessing, BulkAiJob, IiifDownloadJob, BatchTranscribeJob, ClaudeKey, ClaudeKeyShare, ClaudeUsage, LayoutJob, ModelEvaluation, ModelEvaluationResult
 from download_iiif import run_iiif_download, build_local_manifest, local_manifest_path, local_texts_path, LOCAL_MANIFEST_SCHEME
 from transcription_autofix import apply_autofix
 from memory_governor import MemoryGovernor, available_memory_mb, process_rss_mb
 import trocr_recognizer
+import model_registry
 import claude_transcriber
+import model_evaluation
 
 # Registry of stop events keyed by project_id for IIIF background downloads
 _iiif_stop_events = {}
@@ -339,6 +342,8 @@ _ADDED_JOB_COLUMNS = {
         "px_per_mm": "FLOAT",
         "layout_summary_json": "TEXT",
         "layout_summary_at": "DATETIME",
+        "model_eval_image_id": "INTEGER",
+        "model_eval_image_source": "VARCHAR(10)",
     },
     "image": {
         "human_edited": "BOOLEAN DEFAULT 0",
@@ -453,6 +458,18 @@ def reconcile_stale_jobs():
             job.status = "pending"
         if layout_stale:
             db.session.commit()
+        # Model evaluations: a queued one goes back in its queue (the reference
+        # text, if already paid for, is reused); one run inside a "best model
+        # for each manuscript" transcription is redone by that job's resume.
+        eval_stale = ModelEvaluation.query.filter(ModelEvaluation.status.in_(("running", "pending"))).all()
+        for ev in eval_stale:
+            if ev.queued:
+                ev.status = "pending"
+            else:
+                ev.status = "failed"
+                ev.error_message = "Server restarted during the evaluation"
+        if eval_stale:
+            db.session.commit()
         if batch_stale or ai_stale:
             db.session.commit()
             logger.warning("Startup reconciliation: marked %d table analysis(es) and %d AI autofix job(s) as interrupted",
@@ -533,6 +550,10 @@ if not NO_KRAKEN:
         "en_best.mlmodel": get_model_path("en_best.mlmodel"),
         "blla.mlmodel": get_model_path("blla.mlmodel"),
     }
+    # Plus whatever sits in models/custom/ (see model_registry); rescanned by
+    # refresh_custom_models() whenever the model list is asked for.
+    MODEL_PATHS.update(model_registry.scan_custom_models())
+    logger.info("Custom models: %s", sorted(m for m in MODEL_PATHS if model_registry.is_custom_model(m)) or "none")
     # TrOCR models sit alongside the kraken ones in the client's model list
     # but need `transformers`; log once at startup whether they can be used,
     # so a "TrOCR support requires..." error later has context.
@@ -578,6 +599,29 @@ if not NO_KRAKEN:
             logger.error(f"Failed to load baseline model: {e}")
     else:
         logger.error("Baseline model path not found! 'models/blla.mlmodel' is missing.")
+
+def refresh_custom_models():
+    """Re-read models/custom/ into MODEL_PATHS (in place - other code holds
+    the dict): new files appear, removed ones disappear. Returns the custom
+    model ids."""
+    if NO_KRAKEN:
+        return []
+    found = model_registry.scan_custom_models()
+    for name in [m for m in MODEL_PATHS if model_registry.is_custom_model(m) and m not in found]:
+        MODEL_PATHS.pop(name, None)
+    MODEL_PATHS.update(found)
+    return list(found)
+
+
+def resolve_model_path(model_name):
+    """Path of a kraken model, or None. A custom model not seen yet (file
+    added after startup) or gone (file removed) is looked up again."""
+    path = MODEL_PATHS.get(model_name)
+    if model_registry.is_custom_model(model_name) and (not path or not os.path.exists(path)):
+        refresh_custom_models()
+        path = MODEL_PATHS.get(model_name)
+    return path
+
 
 ### Color separation: #######################################################
 
@@ -717,15 +761,16 @@ if not NO_KRAKEN:
                 logger.error("TrOCR model %s requested but transformers is not installed", model_name)
                 return "TrOCR support requires the 'transformers' package", 500
         else:
-            model_path = MODEL_PATHS.get(model_name)
+            model_path = resolve_model_path(model_name)
             if not model_path:
                 logger.error(f"Model not found: {model_name}")
                 return "Model not found", 400
 
-            if model_name != last_ocr_model_name or ocr_model is None:
+            cache_key = model_registry.model_cache_key(model_name, model_path)
+            if cache_key != last_ocr_model_name or ocr_model is None:
                 logger.info(f"Loading model: {model_name}")
-                ocr_model = load_any(model_path, device=selected_device)
-                last_ocr_model_name = model_name
+                ocr_model = model_registry.load_recognizer(model_path, device=selected_device)
+                last_ocr_model_name = cache_key
 
         logger.info("Image processing...")
         image = PILImage.open(image_file)
@@ -997,7 +1042,7 @@ def _ensure_baseline_model():
     return None
 
 
-def _transcribe_image_by_claude(image_id, model_name, user_id, add_page_break):
+def _transcribe_image_by_claude(image_id, model_name, user_id, add_page_break, persist=True, plain=False):
     """Whole-page transcription through the Anthropic API.
 
     No segmentation, colour split or line recognition happens here: Claude sees
@@ -1016,13 +1061,15 @@ def _transcribe_image_by_claude(image_id, model_name, user_id, add_page_break):
     if user_id is None:
         return "Claude transcription needs a user to take the API key from", 400
     try:
-        transcribed_text = claude_transcriber.transcribe_page(image_path, model_name, user_id)
+        transcribed_text = claude_transcriber.transcribe_page(image_path, model_name, user_id, plain=plain)
     except claude_transcriber.ClaudeError as e:
         logger.error("Claude transcription of image %s failed: %s", image_id, e)
         return str(e), e.status
 
     if add_page_break:
         transcribed_text += "⏎"
+    if not persist:
+        return {"text": transcribed_text, "lines": []}
 
     final_text = transcribed_text.strip()
     image_record.auto_transcribed_text = final_text
@@ -1035,10 +1082,13 @@ def _transcribe_image_by_claude(image_id, model_name, user_id, add_page_break):
     return {"text": transcribed_text, "lines": []}
 
 
-def _transcribe_image_by_id(image_id, model_name, ignore_edges=False, add_page_break=False, red_threshold=5.0, enhanced_multi_column=False, column_gap_ratio=0.045, autofix_errors=True, ai_correct=False, user_id=None):
+def _transcribe_image_by_id(image_id, model_name, ignore_edges=False, add_page_break=False, red_threshold=5.0, enhanced_multi_column=False, column_gap_ratio=0.045, autofix_errors=True, ai_correct=False, user_id=None, persist=True, plain=False):
+    """Transcribe one page. persist=False only returns the text and leaves the
+    page's stored transcription alone (the model comparison runs that way);
+    plain=True asks Claude for the untagged reference text."""
     global baseline_model, last_ocr_model_name, ocr_model, selected_device
     if claude_transcriber.is_claude_model(model_name):
-        return _transcribe_image_by_claude(image_id, model_name, user_id, add_page_break)
+        return _transcribe_image_by_claude(image_id, model_name, user_id, add_page_break, persist, plain)
     # See transcribe_image: a TrOCR model replaces only the recognizer, so
     # everything below (segmentation, colour split, autofix) is unchanged.
     use_trocr = trocr_recognizer.is_trocr_model(model_name)
@@ -1047,7 +1097,7 @@ def _transcribe_image_by_id(image_id, model_name, ignore_edges=False, add_page_b
             logger.error("TrOCR model %s requested but transformers is not installed", model_name)
             return "TrOCR support requires the 'transformers' package", 500
     else:
-        model_path = MODEL_PATHS.get(model_name)
+        model_path = resolve_model_path(model_name)
         if not model_path:
             logger.error(f"Model not found: {model_name}")
             return "Model not found", 400
@@ -1063,10 +1113,10 @@ def _transcribe_image_by_id(image_id, model_name, ignore_edges=False, add_page_b
             # Loading is cached and serialised inside trocr_recognizer; doing
             # it here keeps the first page of a batch from loading it twice.
             trocr_recognizer.load_model(model_name, device=selected_device)
-        elif model_name != last_ocr_model_name or ocr_model is None:
+        elif model_registry.model_cache_key(model_name, model_path) != last_ocr_model_name or ocr_model is None:
             logger.info(f"Loading model: {model_name}")
-            ocr_model = load_any(model_path, device=selected_device)
-            last_ocr_model_name = model_name
+            ocr_model = model_registry.load_recognizer(model_path, device=selected_device)
+            last_ocr_model_name = model_registry.model_cache_key(model_name, model_path)
 
     logger.info("Image processing...")
     # Load color image for cropping and analysis
@@ -1309,6 +1359,8 @@ def _transcribe_image_by_id(image_id, model_name, ignore_edges=False, add_page_b
 
     if add_page_break:
         transcribed_text += "⏎"
+    if not persist:
+        return {"text": transcribed_text, "lines": new_lines}
 
     final_text = transcribed_text.strip()
     image_record.auto_transcribed_text = final_text
@@ -2040,9 +2092,14 @@ def run_batch_transcribe(
     resume_offset=0,
     red_auto=False,
     user_id=None,
+    auto_eval=None,
 ):
     """
     Transcribe all images in a project in a background thread.
+
+        model_name "auto": transcribe with the best model of the project's
+            automatic model selection - run first if there is none yet
+            (auto_eval holds its settings and the fallback model).
 
     Projects are serialised by _transcribe_lock: one project runs at a time,
     others wait in "pending" status. Within a project, images are processed
@@ -2107,6 +2164,24 @@ def run_batch_transcribe(
         _page_admission.set_limit(workers)
 
         try:
+            if model_name == AUTO_MODEL:
+                with flask_app.app_context():
+                    j = BatchTranscribeJob.query.get(job_id)
+                    if j is not None:
+                        j.status = "running"
+                        j.error_message = None
+                        db.session.commit()
+                    model_name, how = _resolve_auto_model(project_id, auto_eval or {}, user_id, stop_event)
+                    if stop_event.is_set():
+                        update_job(0, 0, "cancelled")
+                        return
+                    j = BatchTranscribeJob.query.get(job_id)
+                    if j is not None:
+                        j.model_name = model_name
+                        # Not an error: shown under the progress as "why this model".
+                        j.error_message = f"Model chosen automatically: {model_name} - {how}"
+                        db.session.commit()
+                    logger.info("Project %s: automatic model choice %s (%s)", project_id, model_name, how)
             # Claude finds rubrics itself; calibrating red for it is wasted work.
             if red_auto and not claude_transcriber.is_claude_model(model_name):
                 with flask_app.app_context():
@@ -2227,6 +2302,13 @@ def run_batch_transcribe(
 # Batch Transcription Routes
 # ---------------------------------------------------------------------------
 
+def _int_or(value, default):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
 def _as_bool(value, default=False):
     """Coerce a JSON body field that may arrive as a bool or a string."""
     if value is None:
@@ -2270,8 +2352,31 @@ def _parse_transcribe_options(body):
     except (TypeError, ValueError):
         return None, (jsonify({"error": "column_gap_ratio must be a number"}), 400)
 
+    model_name = body.get("model_name", "Tridis_Medieval_EarlyModern.mlmodel")
+    auto_eval = None
+    if model_name == AUTO_MODEL:
+        raw = body.get("auto_eval") or {}
+        reference = raw.get("reference_model") or EVAL_DEFAULT_REFERENCE
+        models = [m for m in (raw.get("models") or []) if m != reference and _eval_model_known(m)]
+        fallback = raw.get("fallback_model") or "TrOCR_Manicule_2026_Latin_Medieval"
+        if not claude_transcriber.is_claude_model(reference):
+            return None, (jsonify({"error": "The reference model must be a Claude model"}), 400)
+        if not models:
+            return None, (jsonify({"error": "Choose at least one model to compare"}), 400)
+        auto_eval = {
+            "reference_model": reference,
+            "models": models,
+            "fallback_model": fallback,
+            "reevaluate": _as_bool(raw.get("reevaluate"), False),
+            # Settings of the local models in the comparison
+            "autofix": _as_bool(raw.get("autofix"), True),
+            "ignore_edges": _as_bool(raw.get("ignore_edges"), True),
+            "fragment_max_pages": _int_or(raw.get("fragment_max_pages"), EVAL_FRAGMENT_MAX_PAGES),
+        }
+
     return {
-        "model_name": body.get("model_name", "Tridis_Medieval_EarlyModern.mlmodel"),
+        "model_name": model_name,
+        "auto_eval": auto_eval,
         "mode": mode,
         "range_from": range_from,
         "range_to": range_to,
@@ -2295,6 +2400,8 @@ def _claude_precheck(opts, user):
     """Refuse to start a Claude job the user has no API key for, and record
     whose key it is. Returns an error response, or None when fine."""
     opts["user_id"] = user.id
+    # "auto" without a key still works: projects already compared use their
+    # best model, the others the fallback model.
     if not claude_transcriber.is_claude_model(opts["model_name"]):
         return None
     key, _source = claude_transcriber.resolve_key(user.id)
@@ -2366,7 +2473,7 @@ def _launch_transcribe_job(project_id, opts, resume_offset=0, auto_resumed=False
             opts["add_page_break"], opts["red_threshold"],
             opts["enhanced_multi_column"], opts["column_gap_ratio"],
             opts["autofix_errors"], opts["ai_correct"], resume_offset,
-            opts.get("red_auto", False), opts.get("user_id"),
+            opts.get("red_auto", False), opts.get("user_id"), opts.get("auto_eval"),
         ),
         daemon=True,
     ).start()
@@ -2626,6 +2733,7 @@ def cancel_batch_transcribe_all():
     owned_ids, shared_ids = _accessible_project_ids(current_user)
     cancelled = [pid for pid in set(owned_ids) | set(shared_ids)
                  if _cancel_transcribe_job(pid)]
+    _cancel_model_evaluations(list(set(owned_ids) | set(shared_ids)), current_user)
 
     logger.info("Stop All transcriptions by %s: cancelled %d job(s) %s",
                 current_user.username, len(cancelled), cancelled)
@@ -2944,6 +3052,7 @@ def format_projects(projects, current_user, with_stats=True):
         for s in ProjectSharing.query.filter(ProjectSharing.project_id.in_(ids)).all():
             shares.setdefault(s.project_id, []).append(s.user_id)
     stats = _project_stats(ids) if with_stats else {}
+    evals = _model_eval_summaries(ids)
 
     results = []
     for p in projects:
@@ -2979,6 +3088,8 @@ def format_projects(projects, current_user, with_stats=True):
                 "error_message": transcribe_job.error_message,
             } if transcribe_job else None,
         }
+        result.update({"model_quality": {}, "model_eval": None, "model_eval_job": None})
+        result.update(evals.get(p.id, {}))
         if with_stats:
             result.update(stats[p.id])
         if p.owner_id == current_user.id:
@@ -4235,6 +4346,703 @@ def export_project_layout_summary(project_id):
     return resp
 
 
+# ---------------------------------------------------------------------------
+# Automatic model selection (see model_evaluation.py for the method)
+# ---------------------------------------------------------------------------
+
+AUTO_MODEL = "auto"  # model_name of a "best model for each manuscript" run
+EVAL_DEFAULT_REFERENCE = "claude-opus-5-5"
+EVAL_ACTIVE = ("pending", "running")
+# A manuscript of at most this many pages is a fragment: there are no other
+# pages to transcribe with a cheaper model, so its page gets the reference
+# model's own (tagged) transcription. Overridable per run (fragment_max_pages).
+EVAL_FRAGMENT_MAX_PAGES = 1
+_eval_worker_lock = threading.Lock()
+_eval_worker_running = False
+
+
+class EvalError(Exception):
+    pass
+
+
+def _eval_model_known(model_name):
+    return (resolve_model_path(model_name) is not None and model_name != "blla.mlmodel") \
+        or trocr_recognizer.is_trocr_model(model_name) \
+        or claude_transcriber.is_claude_model(model_name)
+
+
+def _eval_page_lines(img):
+    """Amount of text on a page (lines), for choosing the sample page: from
+    its layout analysis (run now if missing - no AI, ~1 s), else from an
+    existing transcription."""
+    try:
+        if not _layout_is_current(img) and os.path.exists(img.original):
+            _run_layout_analysis(img)
+        if img.layout_json:
+            lines = model_evaluation.lines_from_layout(json.loads(img.layout_json))
+            if lines is not None:
+                return lines
+    except Exception:
+        db.session.rollback()
+        logger.warning("Layout analysis of image %s failed while choosing the sample page", img.id)
+    return model_evaluation.lines_from_text(img.transcribed_text or img.auto_transcribed_text)
+
+
+def _eval_sample_image(project):
+    """The project's stored sample page, if it still exists."""
+    if not project.model_eval_image_id:
+        return None
+    img = Image.query.get(project.model_eval_image_id)
+    return img if img is not None and img.project_id == project.id else None
+
+
+def _choose_eval_page(project, repick=False, image_id=None):
+    """The sample page of *project* (chosen once and stored on the project;
+    repick=True chooses again, image_id sets it by hand). Returns (image, info)."""
+    if image_id:
+        img = Image.query.get(int(image_id))
+        if img is None or img.project_id != project.id:
+            raise EvalError("The chosen page does not belong to this manuscript")
+        project.model_eval_image_id = img.id
+        project.model_eval_image_source = "manual"
+        db.session.commit()
+        return img, {"reason": "chosen by hand"}
+    current = _eval_sample_image(project)
+    if current is not None and not repick:
+        return current, {"reason": "the manuscript's stored sample page"}
+    images = Image.query.filter_by(project_id=project.id).order_by(Image.id.asc()).all()
+    if not images:
+        raise EvalError("The manuscript has no pages")
+    n = len(images)
+    measured = [(i, _eval_page_lines(images[i])) for i in model_evaluation.sample_indices(n)]
+    idx, info = model_evaluation.pick_sample_page(measured, n)
+    img = images[idx]
+    project.model_eval_image_id = img.id
+    project.model_eval_image_source = "auto"
+    db.session.commit()
+    info["page_number"] = idx + 1
+    logger.info("Model evaluation: project %s sample page %s (%d of %d): %s",
+                project.id, img.name, idx + 1, n, info)
+    return img, info
+
+
+def _reusable_reference(project_id, image_id, reference_model):
+    """An earlier reference transcription of this page by this model."""
+    if not image_id:
+        return None
+    return (ModelEvaluation.query
+            .filter(ModelEvaluation.project_id == project_id,
+                    ModelEvaluation.image_id == image_id,
+                    ModelEvaluation.reference_model == reference_model,
+                    ModelEvaluation.reference_text.isnot(None))
+            .order_by(ModelEvaluation.id.desc()).first())
+
+
+def _eval_red_threshold(project):
+    if project.red_sensitivity is not None:
+        return red_sensitivity_to_threshold(project.red_sensitivity)
+    return red_sensitivity_to_threshold(DEFAULT_RED_SENSITIVITY)
+
+
+def _eval_save_best_on_page(ev, image):
+    """The sample page is already transcribed by the winning model; if the
+    page has no transcription yet, keep that text instead of transcribing it
+    again (for a one-page fragment that is the whole manuscript)."""
+    if not ev.best_model or _page_done(image):
+        return False
+    best = next((r for r in ev.results if r.model_name == ev.best_model and r.text), None)
+    if best is None:
+        return False
+    text = best.text.strip() + "⏎"
+    image.auto_transcribed_text = text
+    image.model_name = ev.best_model
+    image.auto_transcribed_at = _datetime.utcnow()
+    if not image.human_edited:
+        image.transcribed_text = text
+    db.session.commit()
+    _layout_after_transcription(image)
+    return True
+
+
+def _is_fragment(project_id, max_pages):
+    return Image.query.filter_by(project_id=project_id).count() <= max(0, int(max_pages or 0))
+
+
+def _eval_transcribe_fragment(ev, image):
+    """A fragment's page gets the reference model's normal transcription -
+    the tagged prompt (rubrics, functions, ⏎), not the plain reference text -
+    unless it already has a transcription."""
+    if _page_done(image):
+        return False
+    res = transcribe_image_by_id(image.id, ev.reference_model, user_id=ev.user_id,
+                                 add_page_break=True, persist=True)
+    if isinstance(res, tuple):
+        logger.warning("Fragment transcription of page %s with %s failed: %s",
+                       image.name, ev.reference_model, res[0])
+        return False
+    return True
+
+
+def _run_model_evaluation(eval_id, stop_event=None):
+    """Run one evaluation to the end. Does not take _transcribe_lock - the
+    caller holds it (queue worker, or the transcription job it is part of)."""
+    ev = ModelEvaluation.query.get(eval_id)
+    project = Project.query.get(ev.project_id) if ev else None
+    if ev is None or project is None:
+        return ev
+
+    def cancelled():
+        if stop_event is not None and stop_event.is_set():
+            return True
+        db.session.refresh(ev)
+        return ev.status == "cancelled"
+
+    def phase(text):
+        ev.phase = text
+        db.session.commit()
+
+    opts = json.loads(ev.options_json or "{}")
+    models = [m for m in json.loads(ev.models_json or "[]") if m != ev.reference_model]
+    ev.status = "running"
+    ev.error_message = None
+    ev.done = 0
+    ev.total = len(models) + 1
+    ModelEvaluationResult.query.filter_by(evaluation_id=ev.id).delete()
+    phase("Choosing the sample page")
+
+    image, info = _choose_eval_page(project, repick=opts.get("repick_page", False),
+                                    image_id=opts.get("image_id"))
+    ev.image_id = image.id
+    opts["page_info"] = info
+    ev.options_json = json.dumps(opts)
+    db.session.commit()
+    if not os.path.exists(image.original):
+        raise EvalError(f"Image file of page {image.name} is missing")
+
+    prev = None if opts.get("fresh_reference") else _reusable_reference(project.id, image.id, ev.reference_model)
+    if prev is not None and prev.id != ev.id:
+        ev.reference_text = prev.reference_text
+        ev.reference_reused = True
+    else:
+        phase(f"Reference transcription ({ev.reference_model})")
+        res = transcribe_image_by_id(image.id, ev.reference_model, user_id=ev.user_id,
+                                     persist=False, plain=True)
+        if isinstance(res, tuple):
+            raise EvalError(f"Reference transcription failed: {res[0]}")
+        ev.reference_text = (res["text"] or "").strip()
+        ev.reference_reused = False
+    ev.done = 1
+    db.session.commit()
+    if not ev.reference_text:
+        raise EvalError("The reference model returned no text for the sample page")
+
+    threshold = _eval_red_threshold(project)
+    for model_name in models:
+        if cancelled():
+            ev.status = "cancelled"
+            ev.phase = None
+            db.session.commit()
+            return ev
+        phase(f"Transcribing with {model_name}")
+        t0 = time.time()
+        text, error = None, None
+        try:
+            res = transcribe_image_by_id(
+                image.id, model_name,
+                ignore_edges=opts.get("ignore_edges", True), add_page_break=False, red_threshold=threshold,
+                autofix_errors=opts.get("autofix", True), ai_correct=False,
+                user_id=ev.user_id, persist=False,
+            )
+            if isinstance(res, tuple):
+                if res[1] == 200:      # kraken found no lines: an empty reading
+                    text = ""
+                else:
+                    error = str(res[0])
+            else:
+                text = (res["text"] or "").strip()
+        except Exception as e:
+            logger.exception("Model evaluation: %s on image %s failed", model_name, image.id)
+            db.session.rollback()
+            error = str(e)
+        db.session.add(ModelEvaluationResult(
+            evaluation_id=ev.id, model_name=model_name, text=text, error=error,
+            seconds=round(time.time() - t0, 1),
+            similarity=None if text is None else model_evaluation.similarity_percent(ev.reference_text, text),
+        ))
+        ev.done += 1
+        db.session.commit()
+
+    results = [{"model_name": r.model_name, "similarity": r.similarity} for r in ev.results]
+    ev.best_model, ev.best_similarity = model_evaluation.best_result(results)
+    ev.status = "completed"
+    ev.phase = None
+    ev.finished_at = _datetime.utcnow()
+    db.session.commit()
+    try:
+        if _is_fragment(project.id, opts.get("fragment_max_pages", EVAL_FRAGMENT_MAX_PAGES)):
+            phase(f"Transcribing the fragment with {ev.reference_model}")
+            if _eval_transcribe_fragment(ev, image):
+                opts["fragment_transcribed"] = True
+                ev.options_json = json.dumps(opts)
+            ev.phase = None
+            db.session.commit()
+        elif _eval_save_best_on_page(ev, image):
+            logger.info("Model evaluation: kept %s's text as the transcription of page %s",
+                        ev.best_model, image.name)
+    except Exception:
+        db.session.rollback()
+        logger.exception("Could not store the sample page's transcription")
+    logger.info("Model evaluation of project %s done: best %s (%s %%)",
+                project.id, ev.best_model, ev.best_similarity)
+    return ev
+
+
+def _run_model_evaluation_safe(eval_id, stop_event=None):
+    try:
+        return _run_model_evaluation(eval_id, stop_event)
+    except Exception as e:
+        if not isinstance(e, EvalError):
+            logger.exception("Model evaluation %s failed", eval_id)
+        db.session.rollback()
+        ev = ModelEvaluation.query.get(eval_id)
+        if ev is not None:
+            ev.status = "failed"
+            ev.phase = None
+            ev.error_message = str(e)
+            ev.finished_at = _datetime.utcnow()
+            db.session.commit()
+        return ev
+
+
+def _eval_worker():
+    global _eval_worker_running
+    with app.app_context():
+        try:
+            while True:
+                ev = (ModelEvaluation.query
+                      .filter(ModelEvaluation.status == "pending", ModelEvaluation.queued.is_(True))
+                      .order_by(ModelEvaluation.id.asc()).first())
+                if ev is None:
+                    break
+                # Same models, same GPU as the transcription jobs: one at a time.
+                if not _transcribe_lock.acquire(blocking=False):
+                    ev.phase = "Waiting for the running transcription to finish"
+                    db.session.commit()
+                    _transcribe_lock.acquire()
+                try:
+                    db.session.refresh(ev)
+                    if ev.status == "pending":
+                        _run_model_evaluation_safe(ev.id)
+                finally:
+                    _transcribe_lock.release()
+        finally:
+            with _eval_worker_lock:
+                _eval_worker_running = False
+            db.session.remove()
+
+
+def _start_eval_worker():
+    global _eval_worker_running
+    with app.app_context():
+        if not ModelEvaluation.query.filter(ModelEvaluation.status == "pending",
+                                            ModelEvaluation.queued.is_(True)).first():
+            return
+    with _eval_worker_lock:
+        if _eval_worker_running:
+            return
+        _eval_worker_running = True
+    Thread(target=_eval_worker, daemon=True).start()
+
+
+def _resolve_auto_model(project_id, auto, user_id, stop_event):
+    """Model a "best model for each manuscript" job transcribes with: the
+    best of the project's last evaluation, else the result of evaluating now
+    (inline - the caller holds _transcribe_lock), else the fallback model.
+    Returns (model_name, how) - how is shown in the job's message."""
+    fallback = auto.get("fallback_model") or "TrOCR_Manicule_2026_Latin_Medieval"
+    reference = auto.get("reference_model") or EVAL_DEFAULT_REFERENCE
+    # A fragment will never be transcribed with another model, so comparing
+    # is pointless: the reference model transcribes it with the tagged prompt.
+    if _is_fragment(project_id, auto.get("fragment_max_pages", EVAL_FRAGMENT_MAX_PAGES)):
+        if claude_transcriber.resolve_key(user_id)[0] is not None:
+            return reference, "fragment - transcribed directly with the reference model"
+        return fallback, "fallback model (fragment, but no Claude API key)"
+    merged = _merged_quality([project_id]).get(project_id)
+    if merged is not None and merged[1] and not auto.get("reevaluate"):
+        return merged[1], f"best model from the last comparison ({merged[2]:.0f}%)"
+    project = Project.query.get(project_id)
+    sample = _eval_sample_image(project)
+    reusable = _reusable_reference(project_id, sample.id, reference) if sample else None
+    if reusable is None and claude_transcriber.resolve_key(user_id)[0] is None:
+        return fallback, "fallback model (no Claude API key for the comparison)"
+    for ev in ModelEvaluation.query.filter(ModelEvaluation.project_id == project_id,
+                                           ModelEvaluation.status == "pending").all():
+        ev.status = "cancelled"   # about to be done here
+    ev = ModelEvaluation(
+        project_id=project_id, user_id=user_id, status="pending", queued=False,
+        reference_model=reference,
+        models_json=json.dumps(auto.get("models") or []),
+        options_json=json.dumps({"autofix": auto.get("autofix", True),
+                                 "ignore_edges": auto.get("ignore_edges", True),
+                                 "fragment_max_pages": auto.get("fragment_max_pages", EVAL_FRAGMENT_MAX_PAGES)}),
+    )
+    db.session.add(ev)
+    db.session.commit()
+    ev = _run_model_evaluation_safe(ev.id, stop_event)
+    if ev is not None and ev.status == "completed" and ev.best_model:
+        return ev.best_model, f"best model of the comparison just made ({ev.best_similarity:.0f}%)"
+    why = ev.error_message if ev is not None and ev.error_message else "comparison did not finish"
+    return fallback, f"fallback model ({why})"
+
+
+def _last_completed_eval(project_id):
+    return (ModelEvaluation.query
+            .filter(ModelEvaluation.project_id == project_id, ModelEvaluation.status == "completed")
+            .order_by(ModelEvaluation.id.desc()).first())
+
+
+def _eval_dict(ev, with_texts=False):
+    if ev is None:
+        return None
+    img = Image.query.get(ev.image_id) if ev.image_id else None
+    opts = json.loads(ev.options_json or "{}")
+    d = {
+        "id": ev.id,
+        "project_id": ev.project_id,
+        "status": ev.status,
+        "phase": ev.phase,
+        "done": ev.done,
+        "total": ev.total,
+        "reference_model": ev.reference_model,
+        "reference_reused": bool(ev.reference_reused),
+        "models": json.loads(ev.models_json or "[]"),
+        "best_model": ev.best_model,
+        "best_similarity": ev.best_similarity,
+        "error_message": ev.error_message,
+        "image_id": ev.image_id,
+        "image_name": img.name if img else None,
+        "page_info": opts.get("page_info"),
+        "created_at": ev.created_at.isoformat() + "Z" if ev.created_at else None,
+        "finished_at": ev.finished_at.isoformat() + "Z" if ev.finished_at else None,
+        "results": sorted(
+            [{"model_name": r.model_name, "similarity": r.similarity, "seconds": r.seconds,
+              "error": r.error, **({"text": r.text} if with_texts else {})}
+             for r in ev.results],
+            key=lambda r: -(r["similarity"] if r["similarity"] is not None else -1)),
+    }
+    if with_texts:
+        d["reference_text"] = ev.reference_text
+    return d
+
+
+def _merged_quality(project_ids):
+    """{project_id: (quality, best_model, best_similarity, last_eval)}.
+
+    Quality per model merges every completed comparison made on the same
+    sample page against the same reference as the latest one (the newest
+    result of each model wins), so comparing a few more models later adds to
+    the list instead of replacing it."""
+    out = {}
+    if not project_ids:
+        return out
+    evs = (ModelEvaluation.query
+           .filter(ModelEvaluation.project_id.in_(project_ids), ModelEvaluation.status == "completed")
+           .order_by(ModelEvaluation.id.desc()).all())
+    latest = {}
+    for e in evs:
+        latest.setdefault(e.project_id, e)
+    same = [e for e in evs if e.image_id == latest[e.project_id].image_id
+            and e.reference_model == latest[e.project_id].reference_model]
+    results = {}
+    if same:
+        for r in ModelEvaluationResult.query.filter(
+                ModelEvaluationResult.evaluation_id.in_([e.id for e in same])).all():
+            results.setdefault(r.evaluation_id, []).append(r)
+    for pid, last in latest.items():
+        quality = {}
+        for e in same:                       # newest first
+            if e.project_id != pid:
+                continue
+            for r in results.get(e.id, []):
+                if r.model_name not in quality:
+                    quality[r.model_name] = r.similarity
+        quality = {m: q for m, q in quality.items() if q is not None}
+        best, best_sim = model_evaluation.best_result(
+            [{"model_name": m, "similarity": q} for m, q in quality.items()])
+        out[pid] = (quality, best, best_sim, last)
+    return out
+
+
+def _model_eval_summaries(project_ids):
+    """{project_id: {...}} - quality per model and the state of a comparison
+    in progress, for the project list and the model dropdowns."""
+    out = {}
+    for pid, (quality, best, best_sim, last) in _merged_quality(project_ids).items():
+        out[pid] = {
+            "model_quality": quality,
+            "model_eval": {
+                "best_model": best,
+                "best_similarity": best_sim,
+                "reference_model": last.reference_model,
+                "finished_at": last.finished_at.isoformat() + "Z" if last.finished_at else None,
+            },
+        }
+    if project_ids:
+        for e in ModelEvaluation.query.filter(ModelEvaluation.project_id.in_(project_ids),
+                                              ModelEvaluation.status.in_(EVAL_ACTIVE)).all():
+            out.setdefault(e.project_id, {})["model_eval_job"] = {
+                "id": e.id, "status": e.status, "phase": e.phase, "done": e.done, "total": e.total,
+            }
+    return out
+
+
+def _parse_eval_settings(body):
+    reference = body.get("reference_model") or EVAL_DEFAULT_REFERENCE
+    if not claude_transcriber.is_claude_model(reference):
+        raise EvalError("The reference model must be a Claude model")
+    models = body.get("models") or []
+    if not isinstance(models, list) or not models:
+        raise EvalError("Choose at least one model to compare")
+    models = [m for m in dict.fromkeys(models) if m != reference]
+    unknown = [m for m in models if not _eval_model_known(m)]
+    if unknown:
+        raise EvalError("Unknown or unavailable model(s): " + ", ".join(unknown))
+    return reference, models
+
+
+def _estimate_payload(user, project_ids, reference, models, purpose="evaluate",
+                      repick=False, fresh_reference=False, reevaluate=False,
+                      fragment_max_pages=EVAL_FRAGMENT_MAX_PAGES, mode="skip"):
+    """What a run would cost in Claude credit. Only Claude calls cost money:
+    the reference transcription (unless reused) and Claude candidates."""
+    key, source = claude_transcriber.resolve_key(user.id)
+    claude_models = [m for m in models if claude_transcriber.is_claude_model(m)]
+    per_page = {}
+    for m in dict.fromkeys([reference] + claude_models):
+        usd, n = claude_transcriber.average_page_cost(
+            key, m, model_evaluation.DEFAULT_PAGE_COST_USD.get(m, 0.06))
+        per_page[m] = {"usd": round(usd or 0.0, 4), "basis_calls": n}
+    counts = {"projects": 0, "evaluations": 0, "reference_calls": 0, "already_evaluated": 0,
+              "no_pages": 0, "fragments": 0, "fragment_calls": 0}
+    for pid in project_ids:
+        project = Project.query.get(pid)
+        if project is None:
+            continue
+        pages = Image.query.filter_by(project_id=pid).all()
+        if not pages:
+            counts["no_pages"] += 1
+            continue
+        counts["projects"] += 1
+        fragment = len(pages) <= fragment_max_pages
+        if fragment:
+            counts["fragments"] += 1
+            # One tagged transcription per page still to do (per page in
+            # override mode of a "best model" run).
+            todo = sum(1 for img in pages if (purpose == "auto_transcribe" and mode == "override")
+                       or not _page_done(img))
+            counts["fragment_calls"] += todo
+            if purpose == "auto_transcribe":
+                continue
+        if purpose == "auto_transcribe" and not reevaluate:
+            merged = _merged_quality([pid]).get(pid)
+            if merged is not None and merged[1]:
+                counts["already_evaluated"] += 1
+                continue
+        counts["evaluations"] += 1
+        sample = None if repick else _eval_sample_image(project)
+        if fresh_reference or sample is None or _reusable_reference(pid, sample.id, reference) is None:
+            counts["reference_calls"] += 1
+    total = (counts["reference_calls"] + counts["fragment_calls"]) * per_page[reference]["usd"] \
+        + counts["evaluations"] * sum(per_page[m]["usd"] for m in claude_models)
+    credit = claude_transcriber.estimated_credit(key) if key is not None else None
+    remaining = credit["estimated_remaining_usd"] if credit else None
+    return {
+        **counts,
+        "claude_calls": counts["reference_calls"] + counts["fragment_calls"]
+        + counts["evaluations"] * len(claude_models),
+        "local_runs": counts["evaluations"] * (len(models) - len(claude_models)),
+        "per_page": per_page,
+        "total_usd": round(total, 3),
+        "key_available": key is not None,
+        "key_source": source,
+        "credit": credit,
+        "sufficient": None if remaining is None else remaining >= total,
+    }
+
+
+def _accessible_ids(body_ids, user):
+    if not isinstance(body_ids, list) or not body_ids:
+        raise EvalError("project_ids is required")
+    try:
+        ids = [int(i) for i in body_ids]
+    except (TypeError, ValueError):
+        raise EvalError("project_ids must be a list of ids")
+    return [i for i in dict.fromkeys(ids) if check_project_access(i, user)]
+
+
+@app.route("/api/projects/<int:project_id>/model-evaluation", methods=["GET"])
+@jwt_required()
+def get_project_model_evaluation(project_id):
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    if not check_project_access(project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    project = Project.query.get_or_404(project_id)
+    latest = (ModelEvaluation.query.filter_by(project_id=project_id)
+              .order_by(ModelEvaluation.id.desc()).first())
+    last_done = _last_completed_eval(project_id)
+    sample = _eval_sample_image(project)
+    sample_info = None
+    if sample is not None:
+        ids = [i for (i,) in db.session.query(Image.id).filter_by(project_id=project_id).order_by(Image.id.asc()).all()]
+        sample_info = {"image_id": sample.id, "name": sample.name,
+                       "page_number": ids.index(sample.id) + 1 if sample.id in ids else None,
+                       "page_count": len(ids), "source": project.model_eval_image_source}
+    summary = _model_eval_summaries([project_id]).get(project_id, {})
+    return jsonify({
+        "sample_page": sample_info,
+        "model_quality": summary.get("model_quality", {}),
+        "model_eval": summary.get("model_eval"),
+        "latest": _eval_dict(latest, with_texts=True),
+        "last_completed": _eval_dict(last_done, with_texts=True) if last_done and (not latest or last_done.id != latest.id) else None,
+    })
+
+
+@app.route("/api/model-evaluation/estimate", methods=["POST"])
+@jwt_required()
+def estimate_model_evaluation():
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    body = request.get_json(silent=True) or {}
+    try:
+        ids = _accessible_ids(body.get("project_ids"), current_user)
+        reference = body.get("reference_model") or EVAL_DEFAULT_REFERENCE
+        models = [m for m in (body.get("models") or []) if m != reference]
+    except EvalError as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify(_estimate_payload(
+        current_user, ids, reference, models,
+        purpose=body.get("purpose", "evaluate"),
+        repick=_as_bool(body.get("repick_page"), False),
+        fresh_reference=_as_bool(body.get("fresh_reference"), False),
+        reevaluate=_as_bool(body.get("reevaluate"), False),
+        fragment_max_pages=_int_or(body.get("fragment_max_pages"), EVAL_FRAGMENT_MAX_PAGES),
+        mode=body.get("mode", "skip"),
+    ))
+
+
+@app.route("/api/model-evaluation/queue", methods=["POST"])
+@jwt_required()
+def queue_model_evaluation():
+    """Queue the automatic model selection for one or more manuscripts.
+    Body: {project_ids, reference_model, models, autofix, repick_page,
+    fresh_reference, image_id (one project only)}."""
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    if NO_KRAKEN:
+        return jsonify({"error": "Transcription service is not available (Kraken OCR is disabled)"}), 503
+    body = request.get_json(silent=True) or {}
+    try:
+        ids = _accessible_ids(body.get("project_ids"), current_user)
+        reference, models = _parse_eval_settings(body)
+    except EvalError as e:
+        return jsonify({"error": str(e)}), 400
+    if not ids:
+        return jsonify({"error": "No accessible projects"}), 403
+    repick = _as_bool(body.get("repick_page"), False)
+    fresh = _as_bool(body.get("fresh_reference"), False)
+    image_id = body.get("image_id") if len(ids) == 1 else None
+    fragment_max = _int_or(body.get("fragment_max_pages"), EVAL_FRAGMENT_MAX_PAGES)
+    key = claude_transcriber.resolve_key(current_user.id)[0]
+    queued, skipped = [], []
+    for pid in ids:
+        project = Project.query.get(pid)
+        name = project.name if project else str(pid)
+        if Image.query.filter_by(project_id=pid).count() == 0:
+            skipped.append({"id": pid, "name": name, "reason": "no pages"})
+            continue
+        if ModelEvaluation.query.filter(ModelEvaluation.project_id == pid,
+                                        ModelEvaluation.status.in_(EVAL_ACTIVE)).first():
+            skipped.append({"id": pid, "name": name, "reason": "comparison already queued or running"})
+            continue
+        sample = None if (repick or image_id) else _eval_sample_image(project)
+        needs_key = fresh or sample is None or _reusable_reference(pid, sample.id, reference) is None
+        if needs_key and key is None:
+            skipped.append({"id": pid, "name": name,
+                            "reason": "no Claude API key for the reference transcription (add one in Settings)"})
+            continue
+        db.session.add(ModelEvaluation(
+            project_id=pid, user_id=current_user.id, status="pending", queued=True,
+            reference_model=reference, models_json=json.dumps(models),
+            options_json=json.dumps({"autofix": _as_bool(body.get("autofix"), True),
+                                     "ignore_edges": _as_bool(body.get("ignore_edges"), True),
+                                     "fragment_max_pages": fragment_max,
+                                     "repick_page": repick, "fresh_reference": fresh,
+                                     "image_id": image_id}),
+        ))
+        queued.append({"id": pid, "name": name})
+    db.session.commit()
+    _start_eval_worker()
+    return jsonify({"queued": queued, "skipped": skipped}), 202
+
+
+@app.route("/api/model-evaluation/queue", methods=["DELETE"])
+@jwt_required()
+def cancel_model_evaluation():
+    """Cancel queued/running comparisons. Body or ?project_ids=1,2 - none
+    means every comparison the user can see."""
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    body = request.get_json(silent=True) or {}
+    ids = body.get("project_ids")
+    if ids is None and request.args.get("project_ids"):
+        ids = request.args.get("project_ids").split(",")
+    if ids is None:
+        owned, shared = _accessible_project_ids(current_user)
+        ids = owned + shared
+    n = _cancel_model_evaluations([int(i) for i in ids], current_user)
+    return jsonify({"cancelled": n})
+
+
+def _cancel_model_evaluations(project_ids, user):
+    n = 0
+    for ev in ModelEvaluation.query.filter(ModelEvaluation.project_id.in_(project_ids),
+                                           ModelEvaluation.queued.is_(True),
+                                           ModelEvaluation.status.in_(EVAL_ACTIVE)).all():
+        if check_project_access(ev.project_id, user):
+            ev.status = "cancelled"
+            ev.phase = None
+            n += 1
+    db.session.commit()
+    return n
+
+
+@app.route("/api/model-evaluation/queue", methods=["GET"])
+@jwt_required()
+def get_model_evaluation_queue():
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    active = (ModelEvaluation.query.filter(ModelEvaluation.status.in_(EVAL_ACTIVE))
+              .order_by(ModelEvaluation.id.asc()).all())
+    recent = (ModelEvaluation.query.filter(ModelEvaluation.user_id == current_user.id,
+                                           ModelEvaluation.status.in_(("completed", "failed", "cancelled")))
+              .order_by(ModelEvaluation.id.desc()).limit(20).all())
+    names = {p.id: p.name for p in Project.query.filter(
+        Project.id.in_({e.project_id for e in active + recent})).all()} if (active or recent) else {}
+    jobs = []
+    for e in active + recent:
+        if check_project_access(e.project_id, current_user):
+            d = _eval_dict(e)
+            d["project_name"] = names.get(e.project_id)
+            jobs.append(d)
+    return jsonify({"jobs": jobs})
+
+
 @app.route("/api/projects/<int:project_id>/clear-transcriptions", methods=["POST"])
 @jwt_required()
 def clear_project_transcriptions(project_id):
@@ -4568,6 +5376,17 @@ def transcribe_device_status():
         "is_gpu": is_gpu,
         "gpu_name": gpu_name,
     })
+
+@app.route("/api/models", methods=["GET"])
+@jwt_required()
+def list_models():
+    """Models found on this server beyond the client's built-in list: the
+    custom ones in models/custom/ (rescanned on every call)."""
+    custom = refresh_custom_models()
+    return jsonify({
+        "custom": [{"id": m, "label": model_registry.custom_model_label(m)} for m in custom],
+    })
+
 
 # --------------------------------------------------------------------------- #
 # Claude API key, sharing and usage (per-user settings)
@@ -4988,13 +5807,22 @@ def _transcribe_opts_for_resume(job):
         )
         body["mode"] = "skip"
 
+    # A "best model" run that already compared models must not pay for the
+    # comparison again after every restart - the stored result is used.
+    if isinstance(body.get("auto_eval"), dict):
+        body["auto_eval"] = dict(body["auto_eval"], reevaluate=False)
+
     opts, error = _parse_transcribe_options(body)
     if error:
+        model = body["model_name"]
+        if model == AUTO_MODEL:
+            model = (job.model_name if job.model_name and job.model_name != AUTO_MODEL
+                     else "TrOCR_Manicule_2026_Latin_Medieval")
         logger.warning(
             "Project %s: stored transcription options were rejected, resuming "
-            "in skip mode with model %s", job.project_id, job.model_name,
+            "in skip mode with model %s", job.project_id, model,
         )
-        opts, _ = _parse_transcribe_options({"model_name": body["model_name"], "mode": "skip"})
+        opts, _ = _parse_transcribe_options({"model_name": model, "mode": "skip"})
     return opts
 
 
@@ -5169,6 +5997,7 @@ def auto_resume_interrupted_jobs():
 
 auto_resume_interrupted_jobs()
 _start_layout_worker()
+_start_eval_worker()
 
 
 def open_browser():

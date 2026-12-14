@@ -954,6 +954,8 @@ export const startBatchTranscribeAll = async ({
   includeCompleted = false,
   redAuto = false,
   projectIds = null,
+  // With modelName "auto": {reference_model, models, fallback_model, reevaluate}
+  autoEval = null,
 }) => {
   const response = await apiRequest(`${SERVER_URL}/api/batch-transcribe/all`, {
     method: "POST",
@@ -969,6 +971,7 @@ export const startBatchTranscribeAll = async ({
       autofix_errors: autofixErrors,
       ai_correct: aiCorrect,
       include_completed: includeCompleted,
+      ...(autoEval ? { auto_eval: autoEval } : {}),
       // null = every owned project; a list scopes the run (Transcribe Selected).
       ...(projectIds ? { project_ids: projectIds } : {}),
     }),
@@ -1074,6 +1077,14 @@ export const saveDomainConfig = async (config) => {
   });
   if (!response.ok) throw new Error("Failed to save domain config");
   return await response.json();
+};
+
+/** Models found on the server beyond the built-in list: {custom: [{id, label}]}. */
+export const fetchAvailableModels = async () => {
+  const response = await apiRequest(`${SERVER_URL}/api/models`);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Could not load the model list");
+  return data;
 };
 
 /* ------------------------------------------------------------------ *
@@ -1303,4 +1314,45 @@ export const downloadServerFile = async (path, fallbackName) => {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
   return name;
+};
+
+// ---------------------------------------------------------------------------
+// Automatic model selection (compare models on a sample page)
+// ---------------------------------------------------------------------------
+
+export const fetchModelEvaluation = async (projectId) => {
+  const response = await apiRequest(`${SERVER_URL}/api/projects/${projectId}/model-evaluation`);
+  return jsonOrThrow(response, "Failed to load the model comparison");
+};
+
+// body: {project_ids, reference_model, models, purpose: "evaluate"|"auto_transcribe",
+//        repick_page, fresh_reference, reevaluate}
+export const estimateModelEvaluation = async (body) => {
+  const response = await apiRequest(`${SERVER_URL}/api/model-evaluation/estimate`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return jsonOrThrow(response, "Failed to estimate the cost");
+};
+
+// body: {project_ids, reference_model, models, autofix, repick_page, fresh_reference, image_id}
+export const queueModelEvaluation = async (body) => {
+  const response = await apiRequest(`${SERVER_URL}/api/model-evaluation/queue`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return jsonOrThrow(response, "Failed to start the model comparison");
+};
+
+export const cancelModelEvaluation = async (projectIds = null) => {
+  const response = await apiRequest(`${SERVER_URL}/api/model-evaluation/queue`, {
+    method: "DELETE",
+    body: JSON.stringify(projectIds ? { project_ids: projectIds } : {}),
+  });
+  return jsonOrThrow(response, "Failed to cancel the model comparison");
+};
+
+export const fetchModelEvaluationQueue = async () => {
+  const response = await apiRequest(`${SERVER_URL}/api/model-evaluation/queue`);
+  return jsonOrThrow(response, "Failed to load the comparison queue");
 };

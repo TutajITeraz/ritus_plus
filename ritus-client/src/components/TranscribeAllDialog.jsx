@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Button,
   Dialog,
@@ -6,7 +6,6 @@ import {
   CloseButton,
   Stack,
   Text,
-  Select,
   RadioGroup,
   HStack,
   Checkbox,
@@ -16,8 +15,12 @@ import { startBatchTranscribeAll } from "../apiUtils";
 import RedSensitivityControl from "./RedSensitivityControl";
 import ColumnSensitivitySlider from "./ColumnSensitivitySlider";
 import ClaudeModelNote from "./ClaudeModelNote";
-import { isClaudeModel } from "../utils/modelLabels";
-import { useModelCollection } from "../utils/claudeAvailability";
+import { isClaudeModel, modelLabel, AUTO_MODEL, DEFAULT_MODEL } from "../utils/modelLabels";
+import { estimateModelEvaluation } from "../apiUtils";
+import ModelSelect from "./ModelSelect";
+import CostEstimate from "./CostEstimate";
+import { aggregateQuality, defaultEvaluationSettings, formatQuality } from "../utils/modelQuality";
+import { useModelItems } from "../utils/modelList";
 import {
   DEFAULT_RED_SENSITIVITY,
   sensitivityToThreshold,
@@ -27,21 +30,6 @@ import {
   sensitivityToColumnGapRatio,
 } from "../utils/columnSensitivity";
 
-const modelItems = [
-  { label: "Tridis Medieval EarlyModern", value: "Tridis_Medieval_EarlyModern.mlmodel" },
-  { label: "Cremma Generic 1.0.1", value: "cremma-generic-1.0.1.mlmodel" },
-  { label: "ManuMcFondue", value: "ManuMcFondue.mlmodel" },
-  { label: "Catmus Medieval", value: "catmus-medieval.mlmodel" },
-  { label: "CATMUS Print Model", value: "catmus-print-fondue-large.mlmodel" },
-  { label: "McCATMuS (16th-21st c. Polyglot)", value: "McCATMuS_nfd_nofix_V1.mlmodel" },
-  { label: "LECTAUREP (French Admin)", value: "lectaurep_base.mlmodel" },
-  { label: "Lucien Peraire (French Handwriting)", value: "peraire2_ft_MMCFR.mlmodel" },
-  { label: "German Handwriting", value: "german_handwriting.mlmodel" },
-  { label: "Modern English Print", value: "en_best.mlmodel" },
-  { label: "TrOCR Manicule (Latin Medieval HTR)", value: "TrOCR_Manicule_2026_Latin_Medieval" },
-  { label: "Claude Sonnet 5.5 (API)", value: "claude-sonnet-5-5" },
-  { label: "Claude Opus 5.5 (API)", value: "claude-opus-5-5" },
-];
 
 /**
  * TranscribeAllDialog
@@ -60,9 +48,14 @@ const TranscribeAllDialog = ({
   dialogTitle = "Transcribe All Projects",
 }) => {
   const [open, setOpen] = useState(false);
-  const [model, setModel] = useState("TrOCR_Manicule_2026_Latin_Medieval");
+  // Default: every manuscript is transcribed with its own best model.
+  const [model, setModel] = useState(AUTO_MODEL);
+  const isAuto = model === AUTO_MODEL;
   const isClaude = isClaudeModel(model);
-  const models = useModelCollection(modelItems);
+  const [fallbackModel, setFallbackModel] = useState(DEFAULT_MODEL);
+  const [reevaluate, setReevaluate] = useState(false);
+  const [estimate, setEstimate] = useState(null);
+  const [estimateError, setEstimateError] = useState(null);
   const [mode, setMode] = useState("skip");
   const [addPageBreak, setAddPageBreak] = useState(true);
   const [enhancedMultiColumn, setEnhancedMultiColumn] = useState(false);
@@ -88,6 +81,45 @@ const TranscribeAllDialog = ({
     ? eligible.length
     : eligible.length - fullyTranscribed.length;
 
+  // Mean quality per model over the manuscripts that were compared.
+  const { quality, counts, evaluated } = useMemo(() => aggregateQuality(eligible), [eligible]);
+  const qualityHint = useMemo(() => {
+    const h = {};
+    Object.entries(quality).forEach(([m, q]) => {
+      h[m] = `avg ${formatQuality(q)}${counts[m] < eligible.length ? ` (${counts[m]}/${eligible.length})` : ""}`;
+    });
+    return h;
+  }, [quality, counts, eligible.length]);
+  const autoItem = useMemo(() => [{
+    value: AUTO_MODEL,
+    label: "Choose the best model for each manuscript",
+    description: `${evaluated}/${eligible.length} compared`,
+  }], [evaluated, eligible.length]);
+  const modelItems = useModelItems(open);
+  // open: re-read the saved settings each time the dialog opens.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const evalSettings = useMemo(() => defaultEvaluationSettings(modelItems), [open, modelItems]);
+  const targetIds = (effectiveIncludeCompleted ? eligible : eligible.filter((p) => !fullyTranscribed.includes(p)))
+    .map((p) => p.id);
+
+  useEffect(() => {
+    if (!open || !isAuto || targetIds.length === 0) { setEstimate(null); return undefined; }
+    let cancelled = false;
+    estimateModelEvaluation({
+      project_ids: targetIds,
+      reference_model: evalSettings.reference,
+      models: evalSettings.models,
+      purpose: "auto_transcribe",
+      reevaluate,
+      mode,
+      fragment_max_pages: evalSettings.fragmentMaxPages,
+    })
+      .then((e) => { if (!cancelled) { setEstimate(e); setEstimateError(null); } })
+      .catch((e) => { if (!cancelled) setEstimateError(e.message); });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, isAuto, reevaluate, mode, targetIds.join(",")]);
+
   const handleStart = async () => {
     if (willStartCount === 0) return;
     setIsStarting(true);
@@ -109,6 +141,17 @@ const TranscribeAllDialog = ({
         // Always name the projects: the server would otherwise run every
         // owned project, not just the ones this dialog was given.
         projectIds: eligible.map((p) => p.id),
+        autoEval: isAuto
+          ? {
+              reference_model: evalSettings.reference,
+              models: evalSettings.models,
+              fallback_model: fallbackModel,
+              reevaluate,
+              ignore_edges: evalSettings.ignoreEdges,
+              autofix: evalSettings.autofix,
+              fragment_max_pages: evalSettings.fragmentMaxPages,
+            }
+          : null,
       });
       setOpen(false);
       const started = result.started || [];
@@ -192,31 +235,53 @@ const TranscribeAllDialog = ({
 
                 <Stack spacing={2}>
                   <Text fontWeight="bold">Model</Text>
-                  <Select.Root
-                    collection={models}
-                    value={[model]}
-                    onValueChange={(d) => setModel(d.value[0])}
-                  >
-                    <Select.HiddenSelect />
-                    <Select.Control>
-                      <Select.Trigger>
-                        <Select.ValueText placeholder="Select model" />
-                      </Select.Trigger>
-                      <Select.IndicatorGroup>
-                        <Select.Indicator />
-                      </Select.IndicatorGroup>
-                    </Select.Control>
-                    <Select.Positioner>
-                      <Select.Content>
-                        {models.items.map((item) => (
-                          <Select.Item item={item} key={item.value}>
-                            {item.label}
-                            <Select.ItemIndicator />
-                          </Select.Item>
-                        ))}
-                      </Select.Content>
-                    </Select.Positioner>
-                  </Select.Root>
+                  <ModelSelect
+                    value={model}
+                    onChange={setModel}
+                    quality={quality}
+                    qualityHint={qualityHint}
+                    extraItems={autoItem}
+                  />
+                  {isAuto && (
+                    <Stack gap={2} pl={3} borderLeftWidth="2px" borderColor="purple.200">
+                      <Text fontSize="xs" color="gray.600">
+                        Manuscripts already compared (Auto model selection) are transcribed with
+                        their best model. The others are compared first - {modelLabel(evalSettings.reference)}{" "}
+                        transcribes a sample page as the reference, {evalSettings.models.length} model(s)
+                        are scored against it (as last set in Auto model selection) - and then
+                        transcribed with the winner. Claude models are never chosen.
+                      </Text>
+                      <Text fontSize="xs" color="gray.600">
+                        Fragments (up to {evalSettings.fragmentMaxPages} page(s)) are not compared:{" "}
+                        {modelLabel(evalSettings.reference)} transcribes them directly, with rubric and
+                        function tags. Comparison settings: {evalSettings.ignoreEdges ? "ignore edge lines" : "keep edge lines"},{" "}
+                        {evalSettings.autofix ? "find & replace on" : "find & replace off"} - change them in Auto model selection.
+                      </Text>
+                      <Stack gap={1}>
+                        <Text fontSize="sm" fontWeight="medium">Fallback model</Text>
+                        <Text fontSize="xs" color="gray.500">
+                          Used when a manuscript cannot be compared (no API key, no credit, the
+                          comparison failed).
+                        </Text>
+                        <ModelSelect
+                          value={fallbackModel}
+                          onChange={setFallbackModel}
+                          quality={quality}
+                          qualityHint={qualityHint}
+                          includeClaude={false}
+                          size="sm"
+                        />
+                      </Stack>
+                      <Checkbox.Root size="sm" checked={reevaluate} onCheckedChange={(e) => setReevaluate(!!e.checked)}>
+                        <Checkbox.HiddenInput />
+                        <Checkbox.Control>
+                          <Checkbox.Indicator />
+                        </Checkbox.Control>
+                        <Checkbox.Label>Compare again also where a comparison already exists</Checkbox.Label>
+                      </Checkbox.Root>
+                      <CostEstimate estimate={estimate} error={estimateError} title="Estimated Claude cost of the comparisons" />
+                    </Stack>
+                  )}
                 </Stack>
 
                 <Stack spacing={2}>

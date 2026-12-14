@@ -50,6 +50,11 @@ class Project(db.Model):
     # scales, so a later photogrammetry shows up without re-analysing.
     layout_summary_json = db.deferred(db.Column(db.Text))
     layout_summary_at = db.Column(db.DateTime)
+    # The page the automatic model selection compares models on (see
+    # model_evaluation.py), kept so later runs reuse it - and its reference
+    # transcription. source: 'auto' (picked by line counts) or 'manual'.
+    model_eval_image_id = db.Column(db.Integer)
+    model_eval_image_source = db.Column(db.String(10))
     contents = db.relationship('Content', backref='project', cascade='all, delete-orphan')
     batch_processes = db.relationship('BatchProcessing', backref='project', cascade='all, delete-orphan')
     images = db.relationship('Image', backref='project', cascade='all, delete-orphan')
@@ -189,6 +194,53 @@ class LayoutJob(db.Model):
     error_message = db.Column(db.Text)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ModelEvaluation(db.Model):
+    """One run of the automatic model selection on one manuscript: a reference
+    model (Claude, plain-text prompt) transcribes the sample page, every
+    candidate model transcribes it too, and each candidate gets a similarity
+    to the reference (Levenshtein, 0-100 %). The latest completed run of a
+    project is what the model lists show.
+
+    queued=True: runs from the evaluation queue (one worker, restart puts it
+    back in the queue). queued=False: run inline by a "best model for each
+    manuscript" transcription job, which redoes it itself after a restart."""
+    id = db.Column(db.Integer, primary_key=True)
+    project_id = db.Column(db.Integer, db.ForeignKey('project.id', ondelete='CASCADE'), nullable=False, index=True)
+    user_id = db.Column(db.Integer, nullable=False)  # whose Claude key pays
+    image_id = db.Column(db.Integer)
+    status = db.Column(db.String(20), nullable=False, default='pending')  # pending/running/completed/failed/cancelled
+    queued = db.Column(db.Boolean, nullable=False, default=True)
+    reference_model = db.Column(db.String(100), nullable=False)
+    reference_text = db.Column(db.Text)
+    # Whether reference_text was taken over from an earlier run on the same
+    # page (no API call, no cost) instead of being transcribed now.
+    reference_reused = db.Column(db.Boolean, default=False)
+    models_json = db.Column(db.Text, nullable=False)    # candidate model ids
+    options_json = db.Column(db.Text)                   # repick_page, ...
+    best_model = db.Column(db.String(100))
+    best_similarity = db.Column(db.Float)
+    done = db.Column(db.Integer, default=0)
+    total = db.Column(db.Integer, default=0)
+    phase = db.Column(db.String(200))
+    error_message = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    finished_at = db.Column(db.DateTime)
+    results = db.relationship('ModelEvaluationResult', backref='evaluation', cascade='all, delete-orphan', lazy=True)
+
+
+class ModelEvaluationResult(db.Model):
+    """One candidate model's transcription of the sample page, kept whole so
+    it can be inspected, and its similarity to the reference."""
+    id = db.Column(db.Integer, primary_key=True)
+    evaluation_id = db.Column(db.Integer, db.ForeignKey('model_evaluation.id', ondelete='CASCADE'), nullable=False, index=True)
+    model_name = db.Column(db.String(100), nullable=False)
+    text = db.Column(db.Text)
+    similarity = db.Column(db.Float)   # 0-100, None when the model failed
+    seconds = db.Column(db.Float)
+    error = db.Column(db.Text)
 
 
 class ClaudeKey(db.Model):

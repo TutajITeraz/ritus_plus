@@ -5,14 +5,12 @@ import {
   Box,
   Button,
   Dialog,
-  Portal,
   CloseButton,
   Input,
   Stack,
   Text,
   HStack,
   Progress,
-  Select,
   Checkbox,
 } from "@chakra-ui/react";
 import { toaster } from "@/components/ui/toaster";
@@ -21,8 +19,9 @@ import RedSensitivitySlider from "./RedSensitivitySlider";
 import ColumnSensitivitySlider from "./ColumnSensitivitySlider";
 import DeviceStatusBadge from "./DeviceStatusBadge";
 import ClaudeModelNote from "./ClaudeModelNote";
-import { isClaudeModel } from "../utils/modelLabels";
-import { useModelCollection } from "../utils/claudeAvailability";
+import { isClaudeModel, DEFAULT_MODEL } from "../utils/modelLabels";
+import ModelSelect from "./ModelSelect";
+import { useBestModelDefault } from "../utils/modelQuality";
 import {
   DEFAULT_RED_SENSITIVITY,
   sensitivityToThreshold,
@@ -35,24 +34,6 @@ import {
 // Utility function to sleep for a given number of milliseconds
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const modelItems = [
-  {
-    label: "Tridis Medieval EarlyModern",
-    value: "Tridis_Medieval_EarlyModern.mlmodel",
-  },
-  { label: "Cremma Generic 1.0.1", value: "cremma-generic-1.0.1.mlmodel" },
-  { label: "ManuMcFondue", value: "ManuMcFondue.mlmodel" },
-  { label: "Catmus Medieval", value: "catmus-medieval.mlmodel" },
-  { label: "CATMUS Print Model", value: "catmus-print-fondue-large.mlmodel" },
-  { label: "McCATMuS (16th-21st c. Polyglot)", value: "McCATMuS_nfd_nofix_V1.mlmodel" },
-  { label: "LECTAUREP (French Admin)", value: "lectaurep_base.mlmodel" },
-  { label: "Lucien Peraire (French Handwriting)", value: "peraire2_ft_MMCFR.mlmodel" },
-  { label: "German Handwriting", value: "german_handwriting.mlmodel" },
-  { label: "Modern English Print", value: "en_best.mlmodel" },
-  { label: "TrOCR Manicule (Latin Medieval HTR)", value: "TrOCR_Manicule_2026_Latin_Medieval" },
-  { label: "Claude Sonnet 5.5 (API)", value: "claude-sonnet-5-5" },
-  { label: "Claude Opus 5.5 (API)", value: "claude-opus-5-5" },
-];
 
 const Transcribe = ({
   images,
@@ -65,9 +46,11 @@ const Transcribe = ({
   const [pageCount, setPageCount] = useState(images.length);
   const [startPage, setStartPage] = useState(initialStartPage);
   const [endPage, setEndPage] = useState(images.length);
-  const [model, setModel] = useState("TrOCR_Manicule_2026_Latin_Medieval");
+  const [model, setModel] = useState(DEFAULT_MODEL);
   const isClaude = isClaudeModel(model);
-  const models = useModelCollection(modelItems);
+  // Quality of each model on this manuscript (automatic model selection).
+  const [modelQuality, setModelQuality] = useState(null);
+  const markModelTouched = useBestModelDefault(modelQuality, setModel);
   const [ignoreEdges, setIgnoreEdges] = useState(true);
   const [addPageBreak, setAddPageBreak] = useState(true);
   const [enhancedMultiColumn, setEnhancedMultiColumn] = useState(false);
@@ -90,7 +73,9 @@ const Transcribe = ({
     let cancelled = false;
     fetchProject(projectId)
       .then((p) => {
-        if (!cancelled && p.red_sensitivity != null) setRedSensitivity(p.red_sensitivity);
+        if (cancelled) return;
+        if (p.red_sensitivity != null) setRedSensitivity(p.red_sensitivity);
+        setModelQuality(p.model_quality || null);
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -270,36 +255,20 @@ const Transcribe = ({
               <Text fontWeight="bold" mb={2}>
                 Model
               </Text>
-              <Select.Root
-                collection={models}
-                defaultValue={["TrOCR_Manicule_2026_Latin_Medieval"]}
-                onValueChange={(details) => setModel(details.value[0])}
+              <ModelSelect
+                value={model}
+                onChange={(m) => { markModelTouched(); setModel(m); }}
+                quality={modelQuality}
+                container={contentRef}
                 size="sm"
                 disabled={isTranscribing}
-              >
-                <Select.HiddenSelect />
-                <Select.Label>Select model</Select.Label>
-                <Select.Control>
-                  <Select.Trigger>
-                    <Select.ValueText placeholder="Select model" />
-                  </Select.Trigger>
-                  <Select.IndicatorGroup>
-                    <Select.Indicator />
-                  </Select.IndicatorGroup>
-                </Select.Control>
-                <Portal container={contentRef}>
-                  <Select.Positioner>
-                    <Select.Content>
-                      {models.items.map((item) => (
-                        <Select.Item item={item} key={item.value}>
-                          {item.label}
-                          <Select.ItemIndicator />
-                        </Select.Item>
-                      ))}
-                    </Select.Content>
-                  </Select.Positioner>
-                </Portal>
-              </Select.Root>
+              />
+              {modelQuality && Object.keys(modelQuality).length > 0 && (
+                <Text fontSize="xs" color="gray.500" mt={1}>
+                  Grey percentages: similarity to the reference transcription of this
+                  manuscript's sample page (Automatic model selection).
+                </Text>
+              )}
             </Box>
             {!isClaude && (
               <Box>

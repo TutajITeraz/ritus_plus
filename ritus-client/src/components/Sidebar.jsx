@@ -21,7 +21,7 @@ import {
   Checkbox,
 } from "@chakra-ui/react";
 import { RiFileEditFill } from "react-icons/ri";
-import { LuUpload, LuFolder, LuLayoutTemplate, LuRuler, LuLayoutGrid } from "react-icons/lu";
+import { LuUpload, LuFolder, LuLayoutTemplate, LuRuler, LuLayoutGrid, LuScale } from "react-icons/lu";
 import { GiFeather } from "react-icons/gi";
 import { FaRegTrashAlt, FaDownload, FaStop } from "react-icons/fa";
 import { TiArrowBack } from "react-icons/ti";
@@ -69,24 +69,11 @@ import AIAutoFixModal from "./AIAutoFixModal";
 import ClaudeModelNote from "./ClaudeModelNote";
 import DeviceStatusBadge from "./DeviceStatusBadge";
 import { useJobPacing, formatDuration } from "../utils/useJobPacing";
-import { modelLabel, isClaudeModel } from "../utils/modelLabels";
-import { useModelCollection } from "../utils/claudeAvailability";
+import { modelLabel, isClaudeModel, DEFAULT_MODEL, AUTO_MODEL } from "../utils/modelLabels";
+import ModelSelect from "./ModelSelect";
+import ModelEvaluationDialog from "./ModelEvaluationDialog";
+import { bestModel, formatQuality, useBestModelDefault } from "../utils/modelQuality";
 
-const transcribeModelItems = [
-  { label: "Tridis Medieval EarlyModern", value: "Tridis_Medieval_EarlyModern.mlmodel" },
-  { label: "Cremma Generic 1.0.1", value: "cremma-generic-1.0.1.mlmodel" },
-  { label: "ManuMcFondue", value: "ManuMcFondue.mlmodel" },
-  { label: "Catmus Medieval", value: "catmus-medieval.mlmodel" },
-  { label: "CATMUS Print Model", value: "catmus-print-fondue-large.mlmodel" },
-  { label: "McCATMuS (16th-21st c. Polyglot)", value: "McCATMuS_nfd_nofix_V1.mlmodel" },
-  { label: "LECTAUREP (French Admin)", value: "lectaurep_base.mlmodel" },
-  { label: "Lucien Peraire (French Handwriting)", value: "peraire2_ft_MMCFR.mlmodel" },
-  { label: "German Handwriting", value: "german_handwriting.mlmodel" },
-  { label: "Modern English Print", value: "en_best.mlmodel" },
-  { label: "TrOCR Manicule (Latin Medieval HTR)", value: "TrOCR_Manicule_2026_Latin_Medieval" },
-  { label: "Claude Sonnet 5.5 (API)", value: "claude-sonnet-5-5" },
-  { label: "Claude Opus 5.5 (API)", value: "claude-opus-5-5" },
-];
 
 const Sidebar = ({
   project,
@@ -119,9 +106,12 @@ const Sidebar = ({
   // Background transcription job
   const [transcribeJob, setTranscribeJob] = useState(null);
   const [transcribeDialogOpen, setTranscribeDialogOpen] = useState(false);
-  const [transcribeModel, setTranscribeModel] = useState("TrOCR_Manicule_2026_Latin_Medieval");
+  const [transcribeModel, setTranscribeModel] = useState(DEFAULT_MODEL);
   const isClaude = isClaudeModel(transcribeModel);
-  const transcribeModels = useModelCollection(transcribeModelItems);
+  const modelQuality = project?.model_quality || null;
+  const markModelTouched = useBestModelDefault(modelQuality, setTranscribeModel);
+  const [modelEvalOpen, setModelEvalOpen] = useState(false);
+  const bestOfProject = bestModel(modelQuality);
   const [transcribeMode, setTranscribeMode] = useState("skip");
   const [ignoreEdges, setIgnoreEdges] = useState(true);
   const [addPageBreak, setAddPageBreak] = useState(true);
@@ -803,6 +793,27 @@ const Sidebar = ({
                   >
                     <LuLayoutGrid /> Manuscript layout (all pages)
                   </Button>
+                  <Button
+                    size="sm"
+                    variant="subtle"
+                    width="100%"
+                    disabled={!projectId || images.length === 0}
+                    onClick={() => setModelEvalOpen(true)}
+                    title="Transcribe a representative page with a reference model and every chosen model, and rate each model's quality on this manuscript"
+                  >
+                    <LuScale /> Automatic model selection
+                  </Button>
+                  {project?.model_eval_job ? (
+                    <Text fontSize="xs" color="purple.600">
+                      Comparing models… {project.model_eval_job.phase || ""}
+                      {project.model_eval_job.total ? ` (${project.model_eval_job.done}/${project.model_eval_job.total})` : ""}
+                    </Text>
+                  ) : bestOfProject ? (
+                    <Text fontSize="xs" color="gray.600">
+                      Best model here: {modelLabel(bestOfProject.model)}{" "}
+                      <Text as="span" color="gray.500">{formatQuality(bestOfProject.quality)}</Text>
+                    </Text>
+                  ) : null}
                   {isUploading && (
                     <Box width="100%">
                       <ProgressBar 
@@ -886,7 +897,14 @@ const Sidebar = ({
                   )}
                   {transcribeJob?.status === "running" && (
                     <Stack spacing={1}>
-                      <Text fontSize="xs" color="blue.600">Transcribing in background…</Text>
+                      <Text fontSize="xs" color="blue.600">
+                        {transcribeJob.model_name === AUTO_MODEL
+                          ? "Choosing the best model (comparing on a sample page)…"
+                          : "Transcribing in background…"}
+                      </Text>
+                      {transcribeJob.model_name && transcribeJob.model_name !== AUTO_MODEL && (
+                        <Text fontSize="xs" color="gray.600">Model: {modelLabel(transcribeJob.model_name)}</Text>
+                      )}
                       <DeviceStatusBadge />
                       <Progress.Root value={transcribeJob.total_images > 0 ? Math.round((transcribeJob.current_image / transcribeJob.total_images) * 100) : 0} maxW="220px">
                         <HStack gap="3">
@@ -1078,31 +1096,11 @@ const Sidebar = ({
                   </Text>
                   <Stack spacing={2}>
                     <Text fontWeight="bold">Model</Text>
-                    <Select.Root
-                      collection={transcribeModels}
-                      value={[transcribeModel]}
-                      onValueChange={(d) => setTranscribeModel(d.value[0])}
-                    >
-                      <Select.HiddenSelect />
-                      <Select.Control>
-                        <Select.Trigger>
-                          <Select.ValueText placeholder="Select model" />
-                        </Select.Trigger>
-                        <Select.IndicatorGroup>
-                          <Select.Indicator />
-                        </Select.IndicatorGroup>
-                      </Select.Control>
-                      <Select.Positioner>
-                        <Select.Content>
-                          {transcribeModels.items.map((item) => (
-                            <Select.Item item={item} key={item.value}>
-                              {item.label}
-                              <Select.ItemIndicator />
-                            </Select.Item>
-                          ))}
-                        </Select.Content>
-                      </Select.Positioner>
-                    </Select.Root>
+                    <ModelSelect
+                      value={transcribeModel}
+                      onChange={(m) => { markModelTouched(); setTranscribeModel(m); }}
+                      quality={modelQuality}
+                    />
                   </Stack>
                   <Stack spacing={2}>
                     <Text fontWeight="bold">Mode</Text>
@@ -1296,6 +1294,19 @@ const Sidebar = ({
         onOpenPhotogrammetry={() => setPhotoOpen(true)}
         onScaleSaved={handleScaleSaved}
       />
+      {project && (
+        <ModelEvaluationDialog
+          open={modelEvalOpen}
+          onClose={() => setModelEvalOpen(false)}
+          projects={[{ id: project.id ?? Number(projectId), name: project.name, image_count: images.length }]}
+          selectedImageId={selectedImage?.id ?? null}
+          onChanged={async () => {
+            try {
+              setProject(await fetchProject(projectId));
+            } catch { /* keep the old data */ }
+          }}
+        />
+      )}
       <ManuscriptLayoutDialog
         open={manuscriptLayoutOpen}
         onClose={() => setManuscriptLayoutOpen(false)}

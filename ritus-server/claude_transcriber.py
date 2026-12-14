@@ -296,6 +296,27 @@ And from a benedictional page:
 <transcription>uobis aduersa omnia que peccatorum retributione meremini auertat. Et donum in uos spiritus paracliti infundat. ⏎ <subrub>Responsio</subrub> Quod ipse prestare. ⏎ <red>Benedictio in die ascensionis domini</red> ⏎ <func>Benedictio</func> Benedicat uobis omnipotens deus cuius unigenitus hodierna die celorum alta penetrauit, et uobis ubi ille est ascendendi aditum patefecit. Amen. ⏎ Concedat propitius ut sicut post resurrectionem suam discipulis uisus est manifestus, ita uobis in iudicium ueniens uideatur placatus. Amen.</transcription>"""
 
 
+# Prompt of the reference transcription used by the automatic model selection
+# (model_evaluation.py). Same reading rules as SYSTEM_PROMPT, but plain text:
+# no tags, no function names Claude would add from its own knowledge, no ⏎ -
+# only what is written on the page, so every candidate model is measured
+# against the reading itself and not against markup it cannot produce.
+REFERENCE_SYSTEM_PROMPT = """You transcribe one page image of a medieval Latin liturgical manuscript. Your transcription is the reference ("gold standard") against which automatic text-recognition models are scored, so it must contain exactly the text written on the page - nothing more, nothing less.
+
+## Output format
+Think the page through before answering, not in the answer. The answer is ONLY the finished transcription between <transcription> and </transcription>, given once. Inside them write no notes, no explanations, no remarks on legibility, no description of the page.
+
+## Text
+- Read in reading order. On two-column pages read the whole left column, then the right one. Ignore text of the facing page or a neighbouring leaf visible at the edge of the photo.
+- Write every line of the page, rubrics and labels included, as plain running text: join the lines with single spaces (no line breaks) and rejoin words hyphenated at a line end.
+- Resolve scribal abbreviations silently (dns -> dominus, ds -> deus, omps -> omnipotens, xps -> christus, scs -> sanctus, qs -> quesumus, p -> per/pro/prae by context, a stroke over a vowel -> m/n). Abbreviated labels are written out as the word they stand for (Co -> Communio, Off -> Offertorium, V -> Versus, R -> Responsorium) but only where such a label is actually written.
+- Keep the manuscript's medieval spelling (michi, nichil, eterne, celi, e for ae). Write u for consonantal v and i for j.
+- Copy what is written. Do not correct the Latin, do not complete a formula from memory, do not add headings, function names or anything not on the page. A formula given only as an incipit stays an incipit. If a word cannot be read, give your best reading; if there is none, write [...].
+- No markup of any kind: no tags, no brackets around rubrics, no symbols for paragraph or prayer breaks. Red or coloured text is written like the rest.
+- Punctuation light: comma, full stop.
+- Skip folio/page numbers, catchwords, ruling, decoration, neumes and musical notation, later marginal notes and pen trials."""
+
+
 # --------------------------------------------------------------------------- #
 # Transcription
 # --------------------------------------------------------------------------- #
@@ -326,6 +347,14 @@ def _extract(text):
     return blocks[-1] if blocks else text
 
 
+def _clean_plain(text):
+    """Reference (plain) answer: one line of text, no markup."""
+    text = _extract(text).strip()
+    text = re.sub(r"^```[a-z]*\n?|\n?```$", "", text).strip()
+    text = re.sub(r"</?[a-zA-Z]+>", " ", text).replace("⏎", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _clean(text):
     text = _extract(text).strip()
     text = re.sub(r"^```[a-z]*\n?|\n?```$", "", text).strip()
@@ -348,8 +377,10 @@ def _clean(text):
     return text
 
 
-def transcribe_page(image_path, model, user_id):
-    """Transcribe one page image. Returns the marked-up text.
+def transcribe_page(image_path, model, user_id, plain=False):
+    """Transcribe one page image. Returns the marked-up text, or with
+    plain=True the reference text of the automatic model selection
+    (REFERENCE_SYSTEM_PROMPT: no tags, nothing added).
 
     Needs an application context (key lookup and usage logging use the DB).
     Raises ClaudeError."""
@@ -371,7 +402,8 @@ def transcribe_page(image_path, model, user_id):
             # Reasoning goes to (omitted) thinking blocks, not to the answer.
             thinking={"type": "adaptive"},
             output_config={"effort": EFFORT},
-            system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
+            system=[{"type": "text", "text": REFERENCE_SYSTEM_PROMPT if plain else SYSTEM_PROMPT,
+                     "cache_control": {"type": "ephemeral"}}],
             messages=[{
                 "role": "user",
                 "content": [
@@ -391,4 +423,17 @@ def transcribe_page(image_path, model, user_id):
     if response.stop_reason == "max_tokens":
         raise ClaudeError("Claude's answer was cut off (page too long)", 422)
     text = "".join(b.text for b in response.content if b.type == "text")
-    return _clean(text)
+    return _clean_plain(text) if plain else _clean(text)
+
+
+def average_page_cost(key, model, default=None, last=50):
+    """Mean cost (USD) of one page with *model* on *key*, from its usage log
+    (the last *last* calls), else *default*. Returns (usd, calls_used)."""
+    rows = []
+    if key is not None:
+        rows = (ClaudeUsage.query
+                .filter(ClaudeUsage.key_id == key.id, ClaudeUsage.model == model)
+                .order_by(ClaudeUsage.id.desc()).limit(last).all())
+    if rows:
+        return sum(r.cost_usd for r in rows) / len(rows), len(rows)
+    return default, 0
