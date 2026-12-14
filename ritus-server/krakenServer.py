@@ -233,11 +233,9 @@ logger.info(
 # has changed across major versions, so if local and production disagree on
 # segmentation/reading order despite identical code and an identical
 # blla.mlmodel file, a version mismatch here is the next thing to check -
-# see easy_install.sh/easy_install_mac.sh, which pin kraken==5.2.7 at
-# install time, but `pip install git+.../party.git` (also run by those
-# scripts) can silently pull in a newer kraken as a transitive dependency
-# and override that pin (this is exactly what install.log shows happening
-# on this machine).
+# see easy_install.sh/easy_install_mac.sh, which pin kraken==7.3. kraken 7
+# is required: user fine-tuned models in models/custom/ are kraken 7
+# safetensors files (model_registry.load_recognizer).
 try:
     from importlib.metadata import version as _pkg_version
     _kraken_version = _pkg_version("kraken")

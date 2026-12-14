@@ -55,52 +55,47 @@ run_cmd ".venv/bin/pip cache purge"
 #print_and_log "Uninstalling any existing packages to avoid conflicts..."
 #run_cmd ".venv/bin/pip uninstall -y flask flask-cors kraken lightning lightning-utilities matplotlib numpy opencv-python pillow python-bidi pytorch-lightning scikit-image scipy shapely torch torchmetrics torchvision torchaudio backports.tarfile httpx openai flask-caching flask-migrate flask-sqlalchemy rapidfuzz || true"
 
-# Pin versions compatible with kraken==6.0.3 (validated together in this
-# repo's local dev venv: numpy 2.2.6, torch 2.5.1). Keep these updated
+# Pin versions compatible with kraken==7.3 (validated together in this
+# repo's local dev venv: numpy 2.2.6, torch 2.14.0). Keep these updated
 # together as a set - kraken's own metadata (`pip show kraken`) lists its
 # exact required ranges if you need to bump further.
 print_and_log "Installing numpy==2.2.6..."
 run_cmd ".venv/bin/pip install numpy==2.2.6 --quiet"
 
-print_and_log "Installing scikit-image==0.24.0..."
-run_cmd ".venv/bin/pip install scikit-image==0.24.0 --quiet"
+print_and_log "Installing scikit-image==0.26.0..."
+run_cmd ".venv/bin/pip install scikit-image==0.26.0 --quiet"
 
-print_and_log "Installing scipy==1.13.1..."
-run_cmd ".venv/bin/pip install scipy==1.13.1 --quiet"
+print_and_log "Installing scipy==1.16.3..."
+run_cmd ".venv/bin/pip install scipy==1.16.3 --quiet"
 
 print_and_log "Installing torchmetrics==1.4.3..."
 run_cmd ".venv/bin/pip install torchmetrics==1.4.3 --quiet"
 
-print_and_log "Installing lightning==2.4.0..."
-run_cmd ".venv/bin/pip install lightning==2.4.0 --quiet"
+print_and_log "Installing lightning==2.6.6..."
+run_cmd ".venv/bin/pip install lightning==2.6.6 --quiet"
 
-print_and_log "Installing pytorch-lightning==2.4.0..."
-run_cmd ".venv/bin/pip install pytorch-lightning==2.4.0 --quiet"
+print_and_log "Installing pytorch-lightning==2.6.6..."
+run_cmd ".venv/bin/pip install pytorch-lightning==2.6.6 --quiet"
 
-print_and_log "Installing lightning-utilities==0.11.7..."
-run_cmd ".venv/bin/pip install lightning-utilities==0.11.7 --quiet"
 
 print_and_log "Installing python-bidi==0.6.7..."
 run_cmd ".venv/bin/pip install python-bidi==0.6.7 --quiet"
 
-print_and_log "Installing shapely==2.0.7..."
-run_cmd ".venv/bin/pip install shapely==2.0.7 --quiet"
+print_and_log "Installing shapely==2.1.2..."
+run_cmd ".venv/bin/pip install shapely==2.1.2 --quiet"
 
-# Install Kraken WITHOUT --no-deps was the original intent here, but that's
-# exactly what let kraken silently drift from 5.2.7 to 6.0.3 on this machine
-# in the first place: a later step (`pip install git+.../party.git`, which
-# requires torch~=2.5.0) forced torch forward, and because nothing pinned
-# kraken as --no-deps, pip's resolver was free to swap kraken for a
-# torch-2.5-compatible release with no explicit command ever saying so (see
-# install.log). Now that we're deliberately targeting kraken==6.0.3, install
-# it with --no-deps so this can't happen again silently - its dependencies
+# kraken is installed with --no-deps so that no later step can move it to
+# another version: that has happened twice (5.2.7 -> 6.0.3, then 6.0.3 ->
+# 7.3, both pulled in by `pip install git+.../party.git`). Its dependencies
 # are pinned explicitly above/below instead.
-print_and_log "Installing kraken==6.0.3..."
-run_cmd ".venv/bin/pip install kraken==6.0.3 --no-deps --quiet"
+# kraken 7 is required: user fine-tuned models in models/custom/ are kraken 7
+# safetensors files, which kraken 6 cannot read.
+print_and_log "Installing kraken==7.3..."
+run_cmd ".venv/bin/pip install kraken==7.3 --no-deps --quiet"
 
 # Install kraken dependencies explicitly
 print_and_log "Installing kraken dependencies..."
-run_cmd ".venv/bin/pip install coremltools==8.3.0 jsonschema lxml protobuf pyarrow regex rich==14.0.0 scikit-learn==1.5.2 threadpoolctl==3.5.0 jinja2 htrmopo iso639-lang platformdirs click --quiet"
+run_cmd ".venv/bin/pip install coremltools==9.0 jsonschema lxml packaging protobuf pyarrow regex requests rich==14.0.0 scikit-learn==1.7.2 threadpoolctl==3.6.0 jinja2==3.1.6 safetensors==0.7.0 htrmopo==0.6 iso639-lang platformdirs click==8.2.1 --quiet"
 
 print_and_log "Installing flask..."
 run_cmd ".venv/bin/pip install flask --quiet"
@@ -135,15 +130,18 @@ run_cmd ".venv/bin/pip install flask_jwt_extended --quiet"
 print_and_log "Installing pandas..."
 run_cmd ".venv/bin/pip install pandas --quiet"
 
-print_and_log "Installing Party (OCR alternative)..."
-run_cmd ".venv/bin/pip install git+https://github.com/mittagessen/party.git --quiet"
+# Party (git+https://github.com/mittagessen/party.git) is no longer
+# installed: the server does not use it, and its current main branch needs
+# htrmopo~=0.3, which conflicts with kraken 7.3 (htrmopo~=0.6).
 
 print_and_log "Installing transformers (TrOCR recognition models, e.g. TrOCR_Manicule_2026_Latin_Medieval)..."
 # The TrOCR checkpoints are published in the transformers v5 layout
 # (processor_config.json), which transformers 4.x cannot read - hence the
 # >=5 floor. Without this package the server still starts and every kraken
 # model works; only the TrOCR entries in the model dropdown fail.
-run_cmd ".venv/bin/pip install 'transformers>=5,<6' --quiet"
+# transformers 5.13+ needs safetensors>=0.8 and huggingface-hub 1.17+ needs
+# click>=8.4; kraken 7.3 pins safetensors~=0.7 and click<8.3. Hence the pins.
+run_cmd ".venv/bin/pip install transformers==5.12.0 'huggingface-hub>=1.5,<1.17' --quiet"
 
 print_and_log "Installing optional dependencies (backports.tarfile, httpx, openai)..."
 run_cmd ".venv/bin/pip install backports.tarfile httpx openai --force-reinstall --quiet"
@@ -151,32 +149,27 @@ run_cmd ".venv/bin/pip install backports.tarfile httpx openai --force-reinstall 
 print_and_log "Installing anthropic and cryptography (Claude transcription, encrypted API keys)..."
 run_cmd ".venv/bin/pip install anthropic cryptography --quiet"
 
-print_and_log "Reinstalling numpy==2.2.6 to ensure compatibility (party/openai reinstalls above can pull in a different numpy)..."
+print_and_log "Reinstalling numpy==2.2.6 to ensure compatibility (the openai reinstall above can pull in a different numpy)..."
 run_cmd ".venv/bin/pip install --force-reinstall numpy==2.2.6 --quiet"
 
 # Check if user wants to install Torch for acceleration
 read -p "Do you want to install PyTorch for GPU/CPU acceleration (this can take up to 10GB)? (y/n): " accel_choice
 
-# kraken==6.0.3 requires torch>=2.4.0,<=2.9. torch==2.5.1 is what's
-# validated locally alongside it.
+# kraken==7.3 requires torch>=2.9.0,<=2.14. torch==2.14.0/torchvision==0.29.2
+# is what was validated with it. torchaudio is not used by the server and has
+# no release for torch 2.10+, so it is not installed.
 if [[ "$accel_choice" == "y" || "$accel_choice" == "Y" ]]; then
     if [[ "$(uname)" == "Darwin" ]]; then
-        print_and_log "Checking for M1/M2 chip compatibility..."
-        if [[ $(sysctl -n machdep.cpu.brand_string) == *"Apple M1"* || $(sysctl -n machdep.cpu.brand_string) == *"Apple M2"* ]]; then
-            print_and_log "Installing torch==2.5.1 with MPS support (for Apple Silicon)..."
-            run_cmd ".venv/bin/pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --quiet"
-        else
-            print_and_log "Installing CPU-only version of torch==2.5.1..."
-            run_cmd ".venv/bin/pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --quiet"
-        fi
+        print_and_log "Installing torch==2.14.0 (MPS support on Apple Silicon)..."
+        run_cmd ".venv/bin/pip install torch==2.14.0 torchvision==0.29.2 --quiet"
     else
         read -p "Do you have CUDA or ROCm installed? (y/n): " gpu_choice
         if [[ "$gpu_choice" == "y" || "$gpu_choice" == "Y" ]]; then
-            print_and_log "Installing torch==2.5.1 with GPU support..."
-            run_cmd ".venv/bin/pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --quiet"
+            print_and_log "Installing torch==2.14.0 with GPU support..."
+            run_cmd ".venv/bin/pip install torch==2.14.0 torchvision==0.29.2 --quiet"
         else
-            print_and_log "Installing CPU-only version of torch==2.5.1..."
-            run_cmd ".venv/bin/pip install torch==2.5.1+cpu torchvision==0.20.1+cpu torchaudio==2.5.1+cpu -f https://download.pytorch.org/whl/cpu.html --quiet"
+            print_and_log "Installing CPU-only version of torch==2.14.0..."
+            run_cmd ".venv/bin/pip install torch==2.14.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu --quiet"
         fi
     fi
 else

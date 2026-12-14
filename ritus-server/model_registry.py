@@ -58,10 +58,11 @@ def model_cache_key(model_name, path):
 
 
 # --------------------------------------------------------------------------- #
-# Loading: kraken < 7 reads only the CoreML (protobuf) .mlmodel format, while
-# models trained or fine-tuned with kraken 7 are saved as safetensors (an
-# 8-byte header length, a JSON header with "__metadata__", then the weights),
-# even under the .mlmodel extension. Both are accepted here.
+# Loading: models trained or fine-tuned with kraken 7 are saved as safetensors
+# (an 8-byte header length, a JSON header with "__metadata__", then the
+# weights), even under the .mlmodel extension; older models are CoreML
+# (protobuf). kraken 7's load_any reads only CoreML, so safetensors files go
+# through kraken.models.load_models instead.
 # --------------------------------------------------------------------------- #
 
 def is_safetensors_file(path):
@@ -78,49 +79,18 @@ def is_safetensors_file(path):
         return False
 
 
-def _load_safetensors_vgsl(path):
-    """TorchVGSLModel (recognition) from a kraken 7 safetensors file, built
-    with the installed kraken's own layers from the VGSL spec in its
-    metadata."""
-    import json
-    from safetensors import safe_open
-    from kraken.lib.codec import PytorchCodec
-    from kraken.lib.vgsl import TorchVGSLModel
-
-    with safe_open(path, framework="pt") as f:
-        meta = json.loads((f.metadata() or {}).get("kraken_meta") or "{}")
-        # One file can hold several models; take the recognition one.
-        entries = [(uid, m) for uid, m in meta.items()
-                   if isinstance(m, dict) and m.get("_model") == "TorchVGSLModel"
-                   and "recognition" in (m.get("model_type") or m.get("_tasks") or [])]
-        if not entries:
-            raise ValueError(f"{path}: no kraken recognition model in the safetensors metadata")
-        uid, m = entries[0]
-        prefix = f"{uid}.nn."
-        state = {k[len(prefix):]: f.get_tensor(k) for k in f.keys() if k.startswith(prefix)}
-
-    nn = TorchVGSLModel(m["vgsl"])
-    nn.nn.load_state_dict(state, strict=True)
-    if m.get("codec"):
-        nn.add_codec(PytorchCodec(m["codec"]))
-    nn.user_metadata = {"accuracy": [], "metrics": [], "seg_type": "bbox", "one_channel_mode": "1",
-                        "model_type": None, "hyper_params": {}, "legacy_polygons": True}
-    nn.user_metadata.update({k: v for k, v in m.items()
-                             if not k.startswith("_") and k not in ("codec", "vgsl")})
-    # kraken 7 stores a list of tasks, kraken 6 a single string.
-    if isinstance(nn.user_metadata.get("model_type"), list):
-        nn.user_metadata["model_type"] = "recognition"
-    return nn
-
-
 def load_recognizer(path, device="cpu"):
-    """kraken TorchSeqRecognizer from either model format."""
+    """kraken TorchSeqRecognizer from either model format (needs kraken >= 7)."""
     from kraken.lib.models import TorchSeqRecognizer, load_any
 
     if not is_safetensors_file(path):
         return load_any(path, device=device)
-    nn = _load_safetensors_vgsl(path)
-    nn.eval()
-    seq = TorchSeqRecognizer(nn, train=False, device=device)
+    from kraken.models import load_models
+
+    # One file can hold several models; take the recognition one.
+    nets = load_models(path, tasks=["recognition"])
+    if not nets:
+        raise ValueError(f"{path}: no kraken recognition model in this file")
+    seq = TorchSeqRecognizer(nets[0], train=False, device=device)
     seq.kind = "vgsl"
     return seq

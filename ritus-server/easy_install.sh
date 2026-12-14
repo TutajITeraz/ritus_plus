@@ -26,8 +26,8 @@ print_and_log "Installation script started."
 print_and_log "Ensuring Python package manager is installed..."
 run_cmd "python -m ensurepip --upgrade"
 
-# 2. NumPy version required by kraken==6.0.3 (numpy~=2.0.0 per its metadata;
-# validated locally as numpy==2.2.6 alongside kraken 6.0.3/torch 2.5.1).
+# 2. NumPy: kraken==7.3 needs numpy<2.5 and opencv-python 4.12 needs <2.3;
+# validated as numpy==2.2.6 alongside kraken 7.3/torch 2.14.0.
 print_and_log "Installing numpy..."
 run_cmd "pip install numpy==2.2.6"
 
@@ -38,25 +38,20 @@ print_and_log "Installing backports.tarfile==1.2"
 run_cmd "pip install backports.tarfile==1.2"
 
 # Install Kraken and its required dependencies.
-# NOTE: kraken is pinned here via --no-deps deliberately, so that later
-# steps (in particular `pip install git+.../party.git`, which requires
-# torch~=2.5.0) can never silently upgrade kraken to a different version
-# out from under this pin - that's exactly what happened on a machine that
-# installed kraken *without* --no-deps (see easy_install_mac.sh history /
-# install.log): pip's resolver bumped kraken from 5.2.7 to 6.0.3 mid-install
-# once torch got bumped, with no explicit command ever saying so. Since
-# --no-deps means kraken's own dependency list is never installed
-# automatically, they're listed explicitly below instead.
-print_and_log "Installing Kraken version 6.0.3..."
-run_cmd "pip install kraken==6.0.3 --no-deps"
+# kraken is installed with --no-deps so that no later step can move it to
+# another version: that has happened twice (5.2.7 -> 6.0.3, then 6.0.3 ->
+# 7.3, both pulled in by `pip install git+.../party.git`). Its own
+# dependencies are listed explicitly below instead.
+# kraken 7 is required: user fine-tuned models in models/custom/ are kraken 7
+# safetensors files, which kraken 6 cannot read.
+print_and_log "Installing Kraken version 7.3..."
+run_cmd "pip install kraken==7.3 --no-deps"
 
-# Kraken 6.0.3's own dependencies (from its packaging metadata), pinned to
-# the versions validated locally alongside it. torch/torchvision are
-# installed further below since the right build (CPU/CUDA/MPS) depends on
-# the target machine.
+# Kraken 7.3's own dependencies (from its packaging metadata), pinned to the
+# versions validated together. torch/torchvision are installed further below
+# since the right build (CPU/CUDA/MPS) depends on the target machine.
 print_and_log "Installing kraken dependencies..."
-run_cmd "pip install click==8.2.1 jsonschema lxml requests regex pyarrow protobuf jinja2==3.1.6 python-bidi==0.6.7 scipy==1.13.1 scikit-learn==1.5.2 scikit-image==0.24.0 shapely==2.0.7 threadpoolctl==3.5.0 coremltools==8.3.0 rich==14.0.0 lightning==2.4.0 torchmetrics==1.4.3 htrmopo iso639-lang platformdirs"
-
+run_cmd "pip install click==8.2.1 jsonschema lxml requests regex pyarrow packaging protobuf jinja2==3.1.6 python-bidi==0.6.7 scipy==1.16.3 scikit-learn==1.7.2 scikit-image==0.26.0 shapely==2.1.2 threadpoolctl==3.6.0 coremltools==9.0 rich==14.0.0 lightning==2.6.6 torchmetrics==1.4.3 safetensors==0.7.0 htrmopo==0.6 iso639-lang platformdirs"
 # Install server libraries
 print_and_log "Installing Flask..."
 run_cmd "pip install flask"
@@ -82,8 +77,9 @@ run_cmd "pip install matplotlib"
 print_and_log "Installing pandas..."
 run_cmd "pip install pandas"
 
-print_and_log "Installing Party (OCR alternative)..."
-run_cmd "pip install git+https://github.com/mittagessen/party.git"
+# Party (git+https://github.com/mittagessen/party.git) is no longer
+# installed: the server does not use it, and its current main branch needs
+# htrmopo~=0.3, which conflicts with kraken 7.3 (htrmopo~=0.6).
 
 print_and_log "Installing openai and httpx..."
 run_cmd "pip install openai==1.55.3 httpx==0.27.2 --force-reinstall --quiet"
@@ -105,37 +101,31 @@ print_and_log "Installing transformers (TrOCR recognition models, e.g. TrOCR_Man
 # (processor_config.json), which transformers 4.x cannot read - hence the
 # >=5 floor. Without this package the server still starts and every kraken
 # model works; only the TrOCR entries in the model dropdown fail.
-run_cmd "pip install 'transformers>=5,<6' --quiet"
+# transformers 5.13+ needs safetensors>=0.8 and huggingface-hub 1.17+ needs
+# click>=8.4; kraken 7.3 pins safetensors~=0.7 and click<8.3. Hence the pins.
+run_cmd "pip install transformers==5.12.0 'huggingface-hub>=1.5,<1.17' --quiet"
 
 # Check if user wants to install Torch for acceleration
 read -p "Do you want to install PyTorch for GPU/CPU acceleration (this can take up to 10GB)? (y/n): " accel_choice
 
-# kraken==6.0.3 requires torch>=2.4.0,<=2.9. torch==2.5.1 below is the
-# version validated locally alongside kraken 6.0.3/numpy 2.2.6. If you have
-# CUDA installed, pick the --index-url matching your driver's CUDA version
-# (cu121 here matches what this server's GPU box was already running before
-# this upgrade - check `nvidia-smi` and adjust cu121 -> cu124/cu128/etc. if
-# your driver supports a newer one).
+# kraken==7.3 requires torch>=2.9.0,<=2.14. torch==2.14.0/torchvision==0.29.2
+# is what was validated with it. torchaudio is not used by the server and has
+# no release for torch 2.10+, so it is not installed.
+# The plain PyPI torch wheel for Linux already bundles CUDA; for an older
+# driver, pick a matching index from https://pytorch.org/get-started/locally/
 if [[ "$accel_choice" == "y" || "$accel_choice" == "Y" ]]; then
     if [[ "$(uname)" == "Darwin" ]]; then
-        # For macOS, checking for M1 chip and installing the proper PyTorch version
-        print_and_log "Checking for M1/M2 chip compatibility..."
-        if [[ $(sysctl -n machdep.cpu.brand_string) == *"Apple M1"* || $(sysctl -n machdep.cpu.brand_string) == *"Apple M2"* ]]; then
-            print_and_log "Installing torch==2.5.1 with MPS support (for Apple Silicon)..."
-            run_cmd "pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1"
-        else
-            print_and_log "Installing CPU-only version of torch==2.5.1..."
-            run_cmd "pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu"
-        fi
+        print_and_log "Installing torch==2.14.0 (MPS support on Apple Silicon)..."
+        run_cmd "pip install torch==2.14.0 torchvision==0.29.2"
     else
         # For Linux, prompt the user to install CUDA or ROCm if applicable
         read -p "Do you have CUDA or ROCm installed? (y/n): " gpu_choice
         if [[ "$gpu_choice" == "y" || "$gpu_choice" == "Y" ]]; then
-            print_and_log "Installing torch==2.5.1 with GPU support (cu121 - adjust to match your driver)..."
-            run_cmd "pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121"
+            print_and_log "Installing torch==2.14.0 with GPU support..."
+            run_cmd "pip install torch==2.14.0 torchvision==0.29.2"
         else
-            print_and_log "Installing CPU-only version of torch==2.5.1..."
-            run_cmd "pip install torch==2.5.1+cpu torchvision==0.20.1+cpu torchaudio==2.5.1+cpu -f https://download.pytorch.org/whl/cpu.html"
+            print_and_log "Installing CPU-only version of torch==2.14.0..."
+            run_cmd "pip install torch==2.14.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu"
         fi
     fi
 else
