@@ -1325,6 +1325,15 @@ export const fetchModelEvaluation = async (projectId) => {
   return jsonOrThrow(response, "Failed to load the model comparison");
 };
 
+// Set the manuscript's sample page by hand.
+export const setModelEvaluationPage = async (projectId, imageId) => {
+  const response = await apiRequest(`${SERVER_URL}/api/projects/${projectId}/model-evaluation/sample-page`, {
+    method: "PUT",
+    body: JSON.stringify({ image_id: imageId }),
+  });
+  return jsonOrThrow(response, "Failed to set the sample page");
+};
+
 // body: {project_ids, reference_model, models, purpose: "evaluate"|"auto_transcribe",
 //        repick_page, fresh_reference, reevaluate}
 export const estimateModelEvaluation = async (body) => {

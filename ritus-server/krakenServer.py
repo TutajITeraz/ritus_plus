@@ -4896,7 +4896,9 @@ def get_project_model_evaluation(project_id):
         ids = [i for (i,) in db.session.query(Image.id).filter_by(project_id=project_id).order_by(Image.id.asc()).all()]
         sample_info = {"image_id": sample.id, "name": sample.name,
                        "page_number": ids.index(sample.id) + 1 if sample.id in ids else None,
-                       "page_count": len(ids), "source": project.model_eval_image_source}
+                       "page_count": len(ids), "source": project.model_eval_image_source,
+                       "thumbnail": f"{SERVER_URL}/{app.config['UPLOAD_FOLDER']}/project_{project_id}/{sample.name}_{sample.id}_thumbnail.jpg",
+                       "original": f"{SERVER_URL}/{sample.original}"}
     summary = _model_eval_summaries([project_id]).get(project_id, {})
     return jsonify({
         "sample_page": sample_info,
@@ -4905,6 +4907,29 @@ def get_project_model_evaluation(project_id):
         "latest": _eval_dict(latest, with_texts=True),
         "last_completed": _eval_dict(last_done, with_texts=True) if last_done and (not latest or last_done.id != latest.id) else None,
     })
+
+
+@app.route("/api/projects/<int:project_id>/model-evaluation/sample-page", methods=["PUT"])
+@jwt_required()
+def set_project_model_eval_page(project_id):
+    """Set the manuscript's sample page by hand (used by the next comparison)."""
+    current_user = get_current_user()
+    if not current_user:
+        return jsonify({"error": "Authentication required"}), 401
+    if not check_project_access(project_id, current_user):
+        return jsonify({"error": "Access denied"}), 403
+    project = Project.query.get_or_404(project_id)
+    if ModelEvaluation.query.filter(ModelEvaluation.project_id == project_id,
+                                    ModelEvaluation.status.in_(EVAL_ACTIVE)).first():
+        return jsonify({"error": "A comparison is running - stop it before changing the sample page"}), 409
+    image_id = (request.get_json(silent=True) or {}).get("image_id")
+    if not image_id:
+        return jsonify({"error": "image_id is required"}), 400
+    try:
+        img, _info = _choose_eval_page(project, image_id=image_id)
+    except (EvalError, ValueError, TypeError) as e:
+        return jsonify({"error": str(e)}), 400
+    return jsonify({"image_id": img.id, "name": img.name})
 
 
 @app.route("/api/model-evaluation/estimate", methods=["POST"])

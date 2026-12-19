@@ -22,8 +22,10 @@ import { SERVER_URL } from "../config";
 import {
   cancelModelEvaluation,
   estimateModelEvaluation,
+  fetchImages,
   fetchModelEvaluation,
   queueModelEvaluation,
+  setModelEvaluationPage,
 } from "../apiUtils";
 import { isClaudeModel, modelLabel } from "../utils/modelLabels";
 import { useModelItems } from "../utils/modelList";
@@ -40,8 +42,8 @@ import CostEstimate from "./CostEstimate";
  * Props:
  *   open, onClose
  *   projects         – [{id, name, image_count}] - one or more manuscripts
- *   selectedImageId  – page open in the viewer (single project), offered as
- *                      the sample page
+ *   selectedImageId  – page open in the viewer (single project), one click
+ *                      away in the sample page picker
  *   onChanged        – called when a run was queued or finished
  */
 const ModelEvaluationDialog = ({ open, onClose, projects, selectedImageId = null, onChanged }) => {
@@ -55,7 +57,12 @@ const ModelEvaluationDialog = ({ open, onClose, projects, selectedImageId = null
   const [reference, setReference] = useState(initial.reference);
   const [models, setModels] = useState(initial.models);
   const [repickPage, setRepickPage] = useState(false);
-  const [useSelectedPage, setUseSelectedPage] = useState(false);
+  // "Preview & choose" (single project): the manuscript's pages, loaded when
+  // the picker opens, and the one shown in it.
+  const [manualPick, setManualPick] = useState(false);
+  const [savingPage, setSavingPage] = useState(false);
+  const [pageList, setPageList] = useState(null);
+  const [pickIndex, setPickIndex] = useState(0);
   const [freshReference, setFreshReference] = useState(false);
   const [ignoreEdges, setIgnoreEdges] = useState(initial.ignoreEdges);
   const [autofix, setAutofix] = useState(initial.autofix);
@@ -106,6 +113,35 @@ const ModelEvaluationDialog = ({ open, onClose, projects, selectedImageId = null
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, single?.id]);
 
+  // A new manuscript (or reopening) starts without a hand-picked page.
+  useEffect(() => {
+    setManualPick(false);
+    setPageList(null);
+  }, [open, single?.id]);
+
+  // Opens the picker on the stored sample page, else the middle page.
+  const startManualPick = async () => {
+    if (!single) return;
+    if (manualPick) {
+      setManualPick(false);
+      return;
+    }
+    let list = pageList;
+    if (!list) {
+      try {
+        list = [...(await fetchImages(single.id, { silent: true }))].sort((a, b) => a.id - b.id);
+      } catch (e) {
+        toaster.create({ title: "Could not load the pages", description: e.message, type: "error", duration: 5000 });
+        return;
+      }
+      setPageList(list);
+    }
+    if (list.length === 0) return;
+    const at = list.findIndex((p) => p.id === evaluation?.sample_page?.image_id);
+    setPickIndex(at >= 0 ? at : Math.floor((list.length - 1) / 2));
+    setManualPick(true);
+  };
+
   useEffect(() => {
     if (!open || !active) {
       clearInterval(pollRef.current);
@@ -134,7 +170,7 @@ const ModelEvaluationDialog = ({ open, onClose, projects, selectedImageId = null
         reference_model: reference,
         models: candidates,
         purpose: "evaluate",
-        repick_page: repickPage || useSelectedPage,
+        repick_page: repickPage,
         fresh_reference: freshReference,
         fragment_max_pages: fragmentMaxPages,
       })
@@ -143,7 +179,7 @@ const ModelEvaluationDialog = ({ open, onClose, projects, selectedImageId = null
     }, 250);
     return () => { cancelled = true; clearTimeout(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, projectIds.join(","), reference, candidates.join(","), repickPage, useSelectedPage, freshReference, fragmentMaxPages]);
+  }, [open, projectIds.join(","), reference, candidates.join(","), repickPage, freshReference, fragmentMaxPages]);
 
   const toggleModel = (model, checked) =>
     setModels((prev) => (checked ? [...prev, model] : prev.filter((m) => m !== model)));
@@ -161,7 +197,6 @@ const ModelEvaluationDialog = ({ open, onClose, projects, selectedImageId = null
         fragment_max_pages: fragmentMaxPages,
         repick_page: repickPage,
         fresh_reference: freshReference,
-        ...(single && useSelectedPage && selectedImageId ? { image_id: selectedImageId } : {}),
       });
       const queued = res.queued || [];
       const skipped = res.skipped || [];
@@ -188,6 +223,21 @@ const ModelEvaluationDialog = ({ open, onClose, projects, selectedImageId = null
       toaster.create({ title: "Could not start the comparison", description: e.message, type: "error", duration: 8000 });
     } finally {
       setStarting(false);
+    }
+  };
+
+  // Store the page shown in the picker as the manuscript's sample page.
+  const handleUsePage = async (page) => {
+    setSavingPage(true);
+    try {
+      await setModelEvaluationPage(single.id, page.id);
+      setRepickPage(false);
+      await loadEvaluation();
+      setManualPick(false);
+    } catch (e) {
+      toaster.create({ title: "Could not set the sample page", description: e.message, type: "error", duration: 6000 });
+    } finally {
+      setSavingPage(false);
     }
   };
 
@@ -248,6 +298,21 @@ const ModelEvaluationDialog = ({ open, onClose, projects, selectedImageId = null
                     shown={shown}
                     sample={sample}
                     onOpenDiff={openDiff}
+                    manualPick={manualPick}
+                    onManualPick={startManualPick}
+                    picker={manualPick && pageList?.length > 0 && (
+                      <SamplePagePicker
+                        pages={pageList}
+                        index={pickIndex}
+                        onIndex={setPickIndex}
+                        viewerImageId={selectedImageId}
+                        sampleImageId={sample?.image_id ?? null}
+                        locked={active}
+                        saving={savingPage}
+                        onUse={handleUsePage}
+                        onClose={() => setManualPick(false)}
+                      />
+                    )}
                   />
                 )}
 
@@ -348,13 +413,8 @@ const ModelEvaluationDialog = ({ open, onClose, projects, selectedImageId = null
 
                 <Stack gap={2}>
                   <Text fontWeight="bold">Sample page</Text>
-                  {single && selectedImageId && (
-                    <CheckboxRow checked={useSelectedPage} onChange={setUseSelectedPage}
-                      label="Use the page currently open in the viewer" />
-                  )}
                   <CheckboxRow
-                    checked={repickPage || useSelectedPage}
-                    disabled={useSelectedPage}
+                    checked={repickPage}
                     onChange={setRepickPage}
                     label={single ? "Choose the sample page again" : "Choose the sample pages again"}
                     hint="Off: the page chosen last time is kept, so earlier results stay comparable and the reference is reused."
@@ -410,18 +470,112 @@ const CheckboxRow = ({ checked, onChange, label, hint, disabled = false }) => (
   </Stack>
 );
 
-const EvaluationStatus = ({ evaluation, shown, sample, onOpenDiff }) => {
+const openPage = (url) => url && window.open(url, "_blank", "noopener");
+
+/** Page thumbnail; click opens the full image. Falls back to the full image
+ *  when the thumbnail is missing. */
+const PageThumb = ({ thumbnail, original, name, maxH = "220px" }) => {
+  const [src, setSrc] = useState(thumbnail || original);
+  useEffect(() => setSrc(thumbnail || original), [thumbnail, original]);
+  return (
+    <Box
+      as="img"
+      src={src}
+      alt={name}
+      maxH={maxH}
+      maxW="100%"
+      objectFit="contain"
+      borderWidth="1px"
+      borderRadius="sm"
+      cursor="zoom-in"
+      title="Open the full page"
+      onError={() => src !== original && setSrc(original)}
+      onClick={() => openPage(original)}
+    />
+  );
+};
+
+/** Browse the manuscript's pages to choose the sample page by hand. */
+const SamplePagePicker = ({ pages, index, onIndex, viewerImageId, sampleImageId, locked, saving, onUse, onClose }) => {
+  const page = pages[index];
+  const viewerIndex = viewerImageId ? pages.findIndex((p) => p.id === viewerImageId) : -1;
+  const go = (i) => onIndex(Math.min(pages.length - 1, Math.max(0, i)));
+  return (
+    <Stack gap={2} borderWidth="1px" borderRadius="md" p={2} bg="gray.50" _dark={{ bg: "gray.800" }}>
+      <HStack justify="space-between" wrap="wrap" gap={2}>
+        <HStack gap={1}>
+          <Button size="2xs" variant="outline" disabled={index <= 0} onClick={() => go(index - 1)}>‹ previous</Button>
+          <Input
+            type="number"
+            size="2xs"
+            width="64px"
+            min={1}
+            max={pages.length}
+            value={index + 1}
+            onChange={(e) => go((parseInt(e.target.value, 10) || 1) - 1)}
+          />
+          <Text fontSize="xs" color="gray.500">of {pages.length}</Text>
+          <Button size="2xs" variant="outline" disabled={index >= pages.length - 1} onClick={() => go(index + 1)}>next ›</Button>
+        </HStack>
+        <HStack gap={1}>
+          {viewerIndex >= 0 && viewerIndex !== index && (
+            <Button size="2xs" variant="ghost" onClick={() => go(viewerIndex)}>page open in viewer</Button>
+          )}
+          <Button size="2xs" variant="ghost" onClick={onClose}>close</Button>
+        </HStack>
+      </HStack>
+      <HStack align="start" gap={3}>
+        <PageThumb thumbnail={page.thumbnail} original={page.original} name={page.name} />
+        <Stack gap={1} fontSize="xs">
+          <Text fontWeight="bold">{page.name}</Text>
+          <Text color="gray.500">
+            {page.line_count ? `${page.line_count} transcribed line(s)` : "not transcribed yet"}
+          </Text>
+          <Button size="2xs" variant="outline" onClick={() => openPage(page.original)}>view</Button>
+          {page.id === sampleImageId ? (
+            <Badge colorPalette="purple" size="sm" alignSelf="start">current sample page</Badge>
+          ) : (
+            <>
+              <Button size="2xs" colorPalette="purple" loading={saving} disabled={locked}
+                onClick={() => onUse(page)}>
+                use this page
+              </Button>
+              <Text color="gray.500" maxW="200px">
+                {locked
+                  ? "A comparison is running - the sample page can be changed when it ends."
+                  : "Becomes the manuscript's sample page for the next comparison."}
+              </Text>
+            </>
+          )}
+        </Stack>
+      </HStack>
+    </Stack>
+  );
+};
+
+const EvaluationStatus = ({ evaluation, shown, sample, onOpenDiff, manualPick, onManualPick, picker }) => {
   if (!evaluation) return <Spinner size="sm" />;
   const latest = evaluation.latest;
   const running = ["pending", "running"].includes(latest?.status);
   return (
     <Stack gap={2} borderWidth="1px" borderRadius="md" p={3}>
-      <Text fontSize="sm">
-        <strong>Sample page:</strong>{" "}
-        {sample
-          ? `${sample.name} (page ${sample.page_number} of ${sample.page_count}, ${sample.source === "manual" ? "chosen by hand" : "chosen automatically"})`
-          : "not chosen yet - it is chosen when the comparison starts"}
-      </Text>
+      <HStack justify="space-between" align="start" gap={2}>
+        <Text fontSize="sm">
+          <strong>Sample page:</strong>{" "}
+          {sample
+            ? `${sample.name} (page ${sample.page_number} of ${sample.page_count}, ${sample.source === "manual" ? "chosen by hand" : "chosen automatically"})`
+            : "not chosen yet - it is chosen when the comparison starts"}
+        </Text>
+        <HStack gap={1} flexShrink={0}>
+          <Button size="2xs" variant="outline" onClick={onManualPick}>
+            {manualPick ? "▾ preview & choose" : "▸ preview & choose"}
+          </Button>
+          {sample?.original && (
+            <Button size="2xs" variant="ghost" onClick={() => openPage(sample.original)}>view</Button>
+          )}
+        </HStack>
+      </HStack>
+      {picker}
       {running && (
         <Stack gap={1}>
           <Text fontSize="sm" color="purple.600">
